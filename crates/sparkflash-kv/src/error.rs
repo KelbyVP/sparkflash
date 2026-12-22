@@ -97,4 +97,10 @@ pub enum KvError {
     /// [KvStoreTelemetry::replay_global_kv_writes](crate::telemetry::KvStoreTelemetry::replay_global_kv_writes).
     #[error("global KV page {0:?} was published from inside a bounded replay")]
     ReplayWroteGlobalKv(PageId),
+    /// A non-finite (NaN or +/-Infinity) activation value reached a KV quantiser.
+    #[error("non-finite activation value rejected in {context}")]
+    NonFiniteActivation {
+        /// Quantiser entry point that rejected the non-finite slice.
+        context: &'static str,
+    },
 }

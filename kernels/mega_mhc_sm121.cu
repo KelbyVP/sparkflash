@@ -151,6 +151,7 @@ extern "C" __global__ void mega_mhc_fused_bf16_sm121(
     __shared__ float s_reduce[SPARK_M4_MHC_THREADS];
     __shared__ float s_inv_rms;
     __shared__ uint32_t s_failed;
+    __shared__ uint32_t s_non_finite;
 
     uint64_t t_enter = 0u;
     SPARK_GPU_TRACE_ENTER(trace_ring, TRACE_SCOPE_MEGA_MHC, t_enter);
@@ -158,6 +159,7 @@ extern "C" __global__ void mega_mhc_fused_bf16_sm121(
     // Layer l-1's coefficients are 24 scalars: read them once per block into shared memory.
     if (tid == 0u) {
         s_failed = 0u;
+        s_non_finite = 0u;
         s_inv_rms = 1.0f;
         for (uint32_t i = 0; i < SPARK_M4_HC_MULT * SPARK_M4_HC_MULT; ++i) {
             s_b[i] = b_prev[i];
@@ -345,14 +347,22 @@ extern "C" __global__ void mega_mhc_fused_bf16_sm121(
         const uint32_t element = b * SPARK_M4_QUANT_BLOCK;
         const uint32_t index = base + element;
         float amax = 0.0f;
+        bool non_finite_seen = false;
         float values[SPARK_M4_QUANT_BLOCK];
 #pragma unroll
         for (uint32_t k = 0; k < SPARK_M4_QUANT_BLOCK; ++k) {
             const float value = s_xhat[element + k] * rms_weight[index + k] * inverse_rms;
             values[k] = value;
             xhat_normed[index + k] = value;
-            const float magnitude = value < 0.0f ? -value : value;
-            amax = magnitude > amax ? magnitude : amax;
+            if (!spark_act_is_finite_f32(value)) {
+                non_finite_seen = true;
+            } else {
+                const float magnitude = value < 0.0f ? -value : value;
+                amax = magnitude > amax ? magnitude : amax;
+            }
+        }
+        if (non_finite_seen) {
+            atomicOr(&s_non_finite, 1u);
         }
         // X_hat^FP8 is an ACTIVATION operand, so its scale is the reference's act_quant rule
         // (smallest power of two at or above amax/448 after the 1e-4 floor), never the checkpoint
@@ -360,21 +370,29 @@ extern "C" __global__ void mega_mhc_fused_bf16_sm121(
         const uint8_t scale = spark_act_quant_scale_code(amax);
         xhat_scales[index / SPARK_M4_QUANT_BLOCK] = scale;
         const float inverse_scale = 1.0f / spark_ue8m0_decode(scale);
+        const bool poison_block = (failed != 0u) || non_finite_seen;
 #pragma unroll
         for (uint32_t k = 0; k < SPARK_M4_QUANT_BLOCK; ++k) {
             const float value = values[k];
             xhat_fp8[index + k] =
-                failed != 0u ? (uint8_t)0x7Fu : spark_fp8_e4m3_encode(value * inverse_scale);
+                poison_block ? (uint8_t)0x7Fu : spark_fp8_e4m3_encode(value * inverse_scale);
         }
     }
 
+    __syncthreads();
+    const uint32_t any_failed = failed | s_non_finite;
+    if (s_non_finite != 0u && failed == 0u) {
+        for (uint32_t i = tid; i < SPARK_M4_MHC_TILE_ELEMS; i += SPARK_M4_MHC_THREADS) {
+            xhat_fp8[base + i] = (uint8_t)0x7Fu;
+        }
+    }
     if (tid == 0u) {
         // payload_meta: the bytes this layer writes per token - X_l (n*d*2), the quantized block
         // input (d) and its scales (d/32), and the f32 pre-normed block input (d*4). The trace ring
         // is the only place that number is reported.
         const uint32_t meta =
             (uint32_t)(n * d * 2u + d + d / SPARK_M4_QUANT_BLOCK + d * 4u);
-        const uint32_t reported = failed != 0u ? (meta | 0x80000000u) : meta;
+        const uint32_t reported = any_failed != 0u ? (meta | 0x80000000u) : meta;
         SPARK_GPU_TRACE_EXIT(trace_ring, TRACE_SCOPE_MEGA_MHC, layer_id, reported, t_enter);
         // The trace macros expand to nothing when the scope mask is compiled out, so keep these
         // reads alive explicitly instead of depending on the macro's expansion.
@@ -466,6 +484,7 @@ extern "C" __global__ void mega_mhc_fused_bf16_batched_sm121(
     __shared__ float s_reduce[SPARK_M4_MHC_THREADS];
     __shared__ float s_inv_rms;
     __shared__ uint32_t s_failed;
+    __shared__ uint32_t s_non_finite;
 
     uint64_t t_enter = 0u;
     SPARK_GPU_TRACE_ENTER(trace_ring, TRACE_SCOPE_MEGA_MHC, t_enter);
@@ -473,6 +492,7 @@ extern "C" __global__ void mega_mhc_fused_bf16_batched_sm121(
     // Layer l-1's coefficients are 24 scalars: read them once per block into shared memory.
     if (tid == 0u) {
         s_failed = 0u;
+        s_non_finite = 0u;
         s_inv_rms = 1.0f;
         for (uint32_t i = 0; i < SPARK_M4_HC_MULT * SPARK_M4_HC_MULT; ++i) {
             s_b[i] = b_prev[i];
@@ -660,14 +680,22 @@ extern "C" __global__ void mega_mhc_fused_bf16_batched_sm121(
         const uint32_t element = b * SPARK_M4_QUANT_BLOCK;
         const uint32_t index = base + element;
         float amax = 0.0f;
+        bool non_finite_seen = false;
         float values[SPARK_M4_QUANT_BLOCK];
 #pragma unroll
         for (uint32_t k = 0; k < SPARK_M4_QUANT_BLOCK; ++k) {
             const float value = s_xhat[element + k] * rms_weight[index + k] * inverse_rms;
             values[k] = value;
             xhat_normed[index + k] = value;
-            const float magnitude = value < 0.0f ? -value : value;
-            amax = magnitude > amax ? magnitude : amax;
+            if (!spark_act_is_finite_f32(value)) {
+                non_finite_seen = true;
+            } else {
+                const float magnitude = value < 0.0f ? -value : value;
+                amax = magnitude > amax ? magnitude : amax;
+            }
+        }
+        if (non_finite_seen) {
+            atomicOr(&s_non_finite, 1u);
         }
         // X_hat^FP8 is an ACTIVATION operand, so its scale is the reference's act_quant rule
         // (smallest power of two at or above amax/448 after the 1e-4 floor), never the checkpoint
@@ -675,21 +703,29 @@ extern "C" __global__ void mega_mhc_fused_bf16_batched_sm121(
         const uint8_t scale = spark_act_quant_scale_code(amax);
         xhat_scales[index / SPARK_M4_QUANT_BLOCK] = scale;
         const float inverse_scale = 1.0f / spark_ue8m0_decode(scale);
+        const bool poison_block = (failed != 0u) || non_finite_seen;
 #pragma unroll
         for (uint32_t k = 0; k < SPARK_M4_QUANT_BLOCK; ++k) {
             const float value = values[k];
             xhat_fp8[index + k] =
-                failed != 0u ? (uint8_t)0x7Fu : spark_fp8_e4m3_encode(value * inverse_scale);
+                poison_block ? (uint8_t)0x7Fu : spark_fp8_e4m3_encode(value * inverse_scale);
         }
     }
 
+    __syncthreads();
+    const uint32_t any_failed = failed | s_non_finite;
+    if (s_non_finite != 0u && failed == 0u) {
+        for (uint32_t i = tid; i < SPARK_M4_MHC_TILE_ELEMS; i += SPARK_M4_MHC_THREADS) {
+            xhat_fp8[base + i] = (uint8_t)0x7Fu;
+        }
+    }
     if (tid == 0u) {
         // payload_meta: the bytes this layer writes per token - X_l (n*d*2), the quantized block
         // input (d) and its scales (d/32), and the f32 pre-normed block input (d*4). The trace ring
         // is the only place that number is reported.
         const uint32_t meta =
             (uint32_t)(n * d * 2u + d + d / SPARK_M4_QUANT_BLOCK + d * 4u);
-        const uint32_t reported = failed != 0u ? (meta | 0x80000000u) : meta;
+        const uint32_t reported = any_failed != 0u ? (meta | 0x80000000u) : meta;
         SPARK_GPU_TRACE_EXIT(trace_ring, TRACE_SCOPE_MEGA_MHC, layer_id, reported, t_enter);
         // The trace macros expand to nothing when the scope mask is compiled out, so keep these
         // reads alive explicitly instead of depending on the macro's expansion.
