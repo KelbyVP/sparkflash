@@ -596,6 +596,29 @@ fn resolve_thinking(kwargs: &Map<String, Value>) -> bool {
     thinking || enable
 }
 
+/// One effort spelling, with the same reading the API uses.
+///
+/// A trimmed integer string in 1..=100 is that score. Any other string is an
+/// alias, compared without case and without surrounding whitespace. The
+/// checkpoint encoder rejects both of those forms; the API accepts them, and
+/// this parser is what `encode_chat` runs on the raw body after that check.
+fn effort_spelling(name: &str) -> Result<u8, TokenizerSeamError> {
+    let normalized = name.trim();
+    if let Ok(integer) = normalized.parse::<i64>() {
+        if !(1..=100).contains(&integer) {
+            return Err(TokenizerSeamError::InvalidReasoningEffort);
+        }
+        return u8::try_from(integer).map_err(|_| TokenizerSeamError::InvalidReasoningEffort);
+    }
+    Ok(match normalized.to_ascii_lowercase().as_str() {
+        "low" | "minimal" => TEMPLATE_EFFORT_LOW,
+        "high" | "medium" => TEMPLATE_EFFORT_HIGH,
+        "xhigh" => TEMPLATE_EFFORT_XHIGH,
+        "max" => TEMPLATE_EFFORT_MAX,
+        _ => return Err(TokenizerSeamError::InvalidReasoningEffort),
+    })
+}
+
 /// Effort resolution and validation of deepseek_v41.py.
 ///
 /// "none" disables thinking and leaves the budget at the default "high" (the
@@ -617,13 +640,7 @@ fn resolve_effort(
     };
     let score = match &effective {
         Value::Null => TEMPLATE_EFFORT_DEFAULT,
-        Value::String(name) => match name.as_str() {
-            "low" | "minimal" => TEMPLATE_EFFORT_LOW,
-            "high" | "medium" => TEMPLATE_EFFORT_HIGH,
-            "xhigh" => TEMPLATE_EFFORT_XHIGH,
-            "max" => TEMPLATE_EFFORT_MAX,
-            _ => return Err(TokenizerSeamError::InvalidReasoningEffort),
-        },
+        Value::String(name) => effort_spelling(name)?,
         Value::Number(number) => {
             let Some(integer) = number.as_i64() else {
                 return Err(TokenizerSeamError::InvalidReasoningEffort);

@@ -300,6 +300,43 @@ fn chat_template_effort_aliases_match_the_1017_table() {
 }
 
 #[test]
+fn chat_template_accepts_the_spellings_the_api_accepts() {
+    // reasoning::resolve accepts these before encode_chat sees the raw body.
+    // A spelling that passes the API and then fails here is a 400 on a valid request.
+    let seam = seam();
+    let cases = [
+        ("42", 42u8),
+        (" 100 ", 100),
+        ("LOW", 50),
+        (" Max ", 100),
+        ("MiNiMaL", 50),
+    ];
+    for (spelling, score) in cases {
+        let ids = seam
+            .encode_chat(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": spelling
+            }))
+            .unwrap_or_else(|error| panic!("{spelling}: {error}"));
+        let text = seam.decode(&ids).expect("the prompt decodes");
+        assert!(
+            text.contains(&format!("Reasoning Effort: {score} ")),
+            "{spelling} must render {score}: {text}"
+        );
+    }
+    let error = seam
+        .encode_chat(&json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "0"
+        }))
+        .expect_err("a numeric string outside 1..=100 is refused");
+    assert!(
+        matches!(error, TokenizerSeamError::InvalidReasoningEffort),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn chat_template_refuses_unsupported_effort_loudly() {
     // Unknown spellings are still refused with the released server's text.
     let error = seam()
