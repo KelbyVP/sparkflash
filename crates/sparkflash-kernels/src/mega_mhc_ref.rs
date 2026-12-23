@@ -168,6 +168,10 @@ use crate::m4_quant::{QUANT_BLOCK, act_quant_scale_code, fp8_e4m3_encode};
 
 /// The hidden width. Mirrors SPARK_M4_HIDDEN.
 pub const HIDDEN: usize = 5120;
+/// Elements one device tile quantises together. Mirrors SPARK_M4_MHC_TILE_ELEMS.
+///
+/// A non-finite activation anywhere in a tile poisons every FP8 code of that tile.
+pub const MHC_TILE_ELEMS: usize = 1280;
 /// The number of residual streams. Mirrors SPARK_M4_HC_MULT.
 pub const HC_MULT: usize = 4;
 /// Sinkhorn-Knopp iterations. Mirrors SPARK_M4_HC_SINKHORN_ITERS.
@@ -1128,28 +1132,44 @@ fn mega_mhc_layer_inner(
     let normed = block_input_normed(&xhat, rms_weight, inv_rms);
     let mut codes: Counted<u8> = Counted::new();
     let mut scales: Counted<u8> = Counted::new();
-    for block in 0..HIDDEN / QUANT_BLOCK {
-        let base = block * QUANT_BLOCK;
-        let mut amax = 0.0f32;
-        for value in &normed[base..base + QUANT_BLOCK] {
-            let magnitude = value.abs();
-            amax = if magnitude > amax { magnitude } else { amax };
-        }
-        // X_hat^FP8 is an ACTIVATION, so its scale is the reference's act_quant rule: amax floored at
-        // 1e-4, times 1/448 in f32, then the scale exponent rounded UP (kernel.py:36-37, 76-80;
-        // engine quant::e8m0_encode_ceil). The checkpoint weight-grid rule
-        // (ue8m0_from_amax = floor(log2(amax)) - emax) is deliberately a different rule and must not
-        // be used here: on a block whose amax lies above 1.75 * 2^floor(log2 amax) it picks a scale
-        // one power of two too small, and the E4M3 operand differs from the engine's.
-        // act_quant_scale_code is total, so a block containing inf takes code 254 instead of
-        // aborting this oracle (the D8 review's B1).
-        let scale_code = act_quant_scale_code(amax);
-        scales.push(scale_code);
-        // MX encodes the value DIVIDED by the shared power-of-two scale; the decoder multiplies it
-        // back. This is the same value/scale order the reference uses (kernel.py:89-93).
-        let scale = crate::m4_quant::ue8m0_decode(scale_code);
-        for value in &normed[base..base + QUANT_BLOCK] {
-            codes.push(fp8_e4m3_encode(value / scale));
+    // One device tile is MHC_TILE_ELEMS wide. The kernel writes NaN codes for the whole tile when
+    // any normed value in it is non-finite, and it keeps those values out of the scale. The scale
+    // itself stays the activation rule (finite amax, 1e-4 floor, ceil to a power of two). A block
+    // of infinities therefore does not become scale code 254 with saturated finite codes.
+    for tile_start in (0..HIDDEN).step_by(MHC_TILE_ELEMS) {
+        let tile_end = (tile_start + MHC_TILE_ELEMS).min(HIDDEN);
+        let poison = normed[tile_start..tile_end]
+            .iter()
+            .any(|value| !value.is_finite());
+        for base in (tile_start..tile_end).step_by(QUANT_BLOCK) {
+            let mut amax = 0.0f32;
+            for value in &normed[base..base + QUANT_BLOCK] {
+                if value.is_finite() {
+                    let magnitude = value.abs();
+                    if magnitude > amax {
+                        amax = magnitude;
+                    }
+                }
+            }
+            // X_hat^FP8 is an ACTIVATION, so its scale is the reference's act_quant rule: amax floored at
+            // 1e-4, times 1/448 in f32, then the scale exponent rounded UP (kernel.py:36-37, 76-80;
+            // engine quant::e8m0_encode_ceil). The checkpoint weight-grid rule
+            // (ue8m0_from_amax = floor(log2(amax)) - emax) is deliberately a different rule and must not
+            // be used here: on a block whose amax lies above 1.75 * 2^floor(log2 amax) it picks a scale
+            // one power of two too small, and the E4M3 operand differs from the engine's.
+            let scale_code = act_quant_scale_code(amax);
+            scales.push(scale_code);
+            // MX encodes the value DIVIDED by the shared power-of-two scale; the decoder multiplies it
+            // back. This is the same value/scale order the reference uses (kernel.py:89-93).
+            let scale = crate::m4_quant::ue8m0_decode(scale_code);
+            for value in &normed[base..base + QUANT_BLOCK] {
+                let code = if poison {
+                    0x7F
+                } else {
+                    fp8_e4m3_encode(value / scale)
+                };
+                codes.push(code);
+            }
         }
     }
 
@@ -1352,6 +1372,53 @@ mod tests {
                 .map(|value| value.to_bits())
                 .collect::<Vec<_>>(),
             "the update must be bit-reproducible"
+        );
+    }
+
+    /// The device kernel writes the E4M3 NaN code across a whole 1280-element tile when any
+    /// normed activation in that tile is non-finite, and it does not let that value choose the
+    /// scale. A saturated finite code would look like a real activation.
+    #[test]
+    fn a_non_finite_activation_poisons_its_tile_and_leaves_the_next_tile() {
+        // An infinite RMS weight makes one normed activation non-finite. The stream
+        // values stay finite, so the sum of squares, and every other normed element,
+        // match a run whose weight is finite.
+        let mut rms_weight = vec![1.0f32; HIDDEN];
+        rms_weight[0] = f32::INFINITY;
+        let x = vec![1.0f32; HC_MULT * HIDDEN];
+        let (_, _, codes, scales) = mega_mhc_layer(
+            &mut Streams::new(x),
+            &rms_weight,
+            &[0.25; HC_MULT],
+            &zero_predictor(),
+            &mut TrafficLedger::default(),
+        );
+        assert_eq!(codes.len(), HIDDEN);
+        assert!(
+            codes.as_slice()[..MHC_TILE_ELEMS]
+                .iter()
+                .all(|code| *code == 0x7F),
+            "an infinity in a tile poisons every FP8 code of that tile, got {:02x}",
+            codes.as_slice()[0]
+        );
+        assert!(
+            codes.as_slice()[MHC_TILE_ELEMS..]
+                .iter()
+                .any(|code| *code != 0x7F),
+            "a later tile with finite activations keeps its own codes"
+        );
+        let (_, _, _, finite_scales) = mega_mhc_layer(
+            &mut Streams::new(vec![1.0f32; HC_MULT * HIDDEN]),
+            &vec![1.0f32; HIDDEN],
+            &[0.25; HC_MULT],
+            &zero_predictor(),
+            &mut TrafficLedger::default(),
+        );
+        let scale_blocks = MHC_TILE_ELEMS / QUANT_BLOCK;
+        assert_eq!(
+            &scales.as_slice()[..scale_blocks],
+            &finite_scales.as_slice()[..scale_blocks],
+            "non-finite values stay out of the tile's scales"
         );
     }
 
