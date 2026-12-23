@@ -470,6 +470,16 @@ class DeclarationTests(unittest.TestCase):
         self.assertIn("runtime.concurrency", neutral)
         self.assertNotIn("decode.tensor_cores", neutral)
 
+    def test_a_windows_profile_path_is_still_a_profile(self):
+        # `Path.relative_to` on Windows uses backslashes. Git paths use slashes.
+        # Both spellings name the same profile.
+        relative = "crates\\sparkflash-model-deepseek-v41\\config\\deepseek_v41_flash.toml"
+        self.assertTrue(NUMERICS.is_profile(relative), relative)
+        self.assertTrue(
+            NUMERICS.is_profile(relative.replace("\\", "/")),
+            relative,
+        )
+
     def test_ci_against_a_real_git_history(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
