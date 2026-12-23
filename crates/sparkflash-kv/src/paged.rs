@@ -31,12 +31,15 @@
 //! # Policies (fixed here so the tests can be checked against the intent)
 //!
 //! * Allocation pops the free list LIFO; a freed page is pushed to the back.
-//! * A complete block whose hash is already cached is *shared*: the append releases the page it just
-//!   built and points its table at the cached page, incrementing that block's reference count.
+//! * A complete block whose prefix chain is already cached is *shared*: the append releases the page
+//!   it just built and points its table at the cached page, incrementing that block's reference count.
+//!   The chain mixes the parent block's key into the token hash, so a later block is shared only when
+//!   every block in front of it matched too. The same 64 tokens behind a different prefix miss, and
+//!   one sequence that repeats a block keeps a page for each copy.
 //! * When the last table reference to a complete block drops, the page goes to the front of the free
-//!   list but keeps its block hash while it waits there: a later sequence with the same block
+//!   list but keeps its chain key while it waits there: a later sequence with the same prefix
 //!   reuses the data instead of recomputing it. Allocating that page for a different block drops the
-//!   hash first (that drop is the eviction this module counts).
+//!   key first (that drop is the eviction this module counts).
 //! * Only complete 64-token blocks are shared; a partial block's hash would change as it fills.
 //!
 //! # What is refused
@@ -58,6 +61,29 @@ use std::collections::{HashMap, VecDeque};
 use crate::config::KV_PAGE_TOKENS;
 use crate::layout::PageId;
 use crate::radix::block_hash;
+
+/// Lookup key of one complete block.
+///
+/// `parent` is 0 for the first block and the previous block's key after that. A key made from
+/// the token ids alone would share a block that was filled under a different prefix, and it
+/// would point both copies of a repeated block at one page.
+fn prefix_block_key(parent: u64, block: &[u32]) -> u64 {
+    parent
+        .wrapping_mul(0x0000_0100_0000_01b3)
+        .wrapping_add(0xcbf2_9ce4_8422_2325)
+        ^ block_hash(block)
+}
+
+/// The chain key of the last complete block in `tokens`.
+fn prefix_chain_key(tokens: &[u32]) -> u64 {
+    let mut parent = 0u64;
+    let complete = tokens.len() / KV_PAGE_TOKENS;
+    for block in 0..complete {
+        let start = block * KV_PAGE_TOKENS;
+        parent = prefix_block_key(parent, &tokens[start..start + KV_PAGE_TOKENS]);
+    }
+    parent
+}
 
 /// A sequence handle in the serving front end. Opaque here: any u64 works.
 pub type SeqId = u64;
@@ -332,7 +358,7 @@ impl PagedKvCache {
     }
 
     /// Appends `tokens` to the sequence, allocating a page for every block the append opens and
-    /// sharing a complete block whose hash is already cached.
+    /// sharing a complete block whose prefix chain is already cached.
     ///
     /// # Errors
     /// An unknown sequence, or no page to allocate (a new block needs one before it can be hashed).
@@ -378,7 +404,7 @@ impl PagedKvCache {
                 let len = state.tokens.len();
                 (len.is_multiple_of(KV_PAGE_TOKENS)).then(|| {
                     let block = len / KV_PAGE_TOKENS - 1;
-                    let key = block_hash(&state.tokens[block * KV_PAGE_TOKENS..len]);
+                    let key = prefix_chain_key(&state.tokens);
                     (block, key)
                 })
             };
@@ -483,8 +509,11 @@ impl PagedKvCache {
             )
         };
         let tail = self.free_tails.pop().ok_or(PagingError::TailCapacity)?;
+        let mut parent = 0u64;
         for (block, page) in pages.iter().enumerate() {
-            let key = block_hash(&tokens[block * KV_PAGE_TOKENS..(block + 1) * KV_PAGE_TOKENS]);
+            let start = block * KV_PAGE_TOKENS;
+            let key = prefix_block_key(parent, &tokens[start..start + KV_PAGE_TOKENS]);
+            parent = key;
             let entry = self
                 .cached
                 .get_mut(&key)
@@ -922,6 +951,66 @@ mod tests {
             cache.check_invariants(),
             Err(PagingError::Invariant(_))
         ));
+    }
+
+    #[test]
+    fn a_later_block_match_must_not_count_as_a_leading_prefix() {
+        let mut cache = PagedKvCache::new(PagedGeometry::new(8, 4).expect("geometry"));
+        cache.add_sequence(1).expect("add");
+        let mut first = vec![1u32; KV_PAGE_TOKENS];
+        first.extend(std::iter::repeat_n(2u32, KV_PAGE_TOKENS));
+        assert_eq!(cache.append(1, &first).expect("append A").shared, 0);
+        cache.free_sequence(1).expect("free A");
+        cache.add_sequence(2).expect("add B");
+        let mut second = vec![9u32; KV_PAGE_TOKENS];
+        second.extend(std::iter::repeat_n(2u32, KV_PAGE_TOKENS));
+        let report = cache.append(2, &second).expect("append B");
+        assert_eq!(
+            report.shared, 0,
+            "a block that matches only after a different prefix is not a prefix hit"
+        );
+        let table = cache.table(2).expect("table");
+        assert_ne!(
+            table.page_for(0),
+            table.page_for(1),
+            "the second block must keep its own page"
+        );
+        cache.check_invariants().expect("invariants");
+    }
+
+    #[test]
+    fn a_repeated_block_must_not_alias_one_page_inside_one_sequence() {
+        let mut cache = PagedKvCache::new(PagedGeometry::new(8, 4).expect("geometry"));
+        cache.add_sequence(1).expect("add");
+        let report = cache
+            .append(1, &vec![1u32; 2 * KV_PAGE_TOKENS])
+            .expect("append");
+        assert_eq!(report.shared, 0, "nothing was cached before this prompt");
+        cache
+            .check_invariants()
+            .expect("one sequence must be allowed to repeat a 64-token block");
+    }
+
+    #[test]
+    fn a_full_prefix_still_shares_every_leading_block() {
+        let mut cache = PagedKvCache::new(PagedGeometry::new(8, 4).expect("geometry"));
+        cache.add_sequence(1).expect("add");
+        let mut prompt = vec![4u32; KV_PAGE_TOKENS];
+        prompt.extend(std::iter::repeat_n(5u32, KV_PAGE_TOKENS));
+        assert_eq!(cache.append(1, &prompt).expect("append A").shared, 0);
+        cache.free_sequence(1).expect("free A");
+        cache.add_sequence(2).expect("add B");
+        let report = cache.append(2, &prompt).expect("append B");
+        assert_eq!(report.shared, 2);
+        let b0 = cache.table(2).expect("B").page_for(0);
+        let b1 = cache.table(2).expect("B").page_for(1);
+        cache.add_sequence(3).expect("add C");
+        cache.append(3, &prompt).expect("append C");
+        let c0 = cache.table(3).expect("C").page_for(0);
+        let c1 = cache.table(3).expect("C").page_for(1);
+        assert_eq!(b0, c0);
+        assert_eq!(b1, c1);
+        cache.check_invariants().expect("invariants");
     }
 
     #[test]
