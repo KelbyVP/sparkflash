@@ -43,10 +43,10 @@
 //! container-level call names the file it was given, and the source names the tensor, with the
 //! shard kept in the detail.
 
+use crate::positioned::PositionedFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
