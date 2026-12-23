@@ -39,6 +39,7 @@ pub mod mhc;
 pub mod nvfp4;
 pub mod parallel;
 pub mod plan;
+pub mod positioned;
 pub mod quant;
 pub mod rank_file;
 pub mod rng;
