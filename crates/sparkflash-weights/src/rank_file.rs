@@ -36,9 +36,9 @@
 //! every rank file shares - the preamble, the index hash, the payload digests, the page alignment,
 //! the streaming writer and the payload verify - and the slot index the walk-ordered packs share.
 
+use crate::positioned::PositionedFile;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
