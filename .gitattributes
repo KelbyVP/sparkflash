@@ -1,0 +1,4 @@
+# Golden prompts are compared byte for byte with the encoder, which writes LF.
+# A CRLF checkout must not change those bytes.
+reference/encoding/tests/test_output_*.txt text eol=lf
+reference/encoding/tests/test_input_*.json text eol=lf
