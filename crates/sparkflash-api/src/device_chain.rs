@@ -2138,6 +2138,9 @@ mod tests {
     }
 
     #[test]
+    // `Path::join` of a rooted name is the escape this test proves. Clippy's
+    // `join_absolute_paths` lint is that escape, so the test keeps the join.
+    #[allow(clippy::join_absolute_paths)]
     fn payload_paths_must_stay_inside_the_envelope_directory() {
         let base = std::env::temp_dir().join("sparkflash-envelope");
         assert!(base.is_absolute(), "the envelope base must be absolute");
