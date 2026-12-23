@@ -14,6 +14,7 @@
 
 //! Codec round-trip, boundary and reference-semantics tests.
 
+use sparkflash_kv::KvError;
 use sparkflash_kv::fp4::{
     self, E2M1_MAX, E4M3_MAX, E8M0_MAX, E8M0_MIN_POSITIVE, IndexerKEntry, MainKvEntry, SwaKvSlot,
     dequantize_indexer_k, dequantize_main_kv, dequantize_swa_slot, e2m1_decode, e2m1_encode,
@@ -290,17 +291,22 @@ fn exactly_representable_values_survive_quantisation_untouched() {
 
 #[test]
 fn nan_and_infinity_follow_the_documented_policy() {
-    let mut values = vec![1.0f32; MAIN_KV_DIM];
-    values[0] = f32::NAN;
-    values[1] = f32::INFINITY;
-    values[2] = f32::NEG_INFINITY;
-    let entry = quantize_main_kv(&values).expect("512 values");
-    let mut decoded = vec![0f32; MAIN_KV_DIM];
-    dequantize_main_kv(&entry, &mut decoded).expect("512 values");
-    let scale = e4m3_decode(entry.scales[0]);
-    assert_eq!(decoded[0], 0.0);
-    assert_eq!(decoded[1], E2M1_MAX * scale);
-    assert_eq!(decoded[2], -E2M1_MAX * scale);
+    // Low-level scalar E2M1 codec remains deterministic and saturating.
+    assert_eq!(e2m1_decode(e2m1_encode(f32::NAN)), 0.0);
+    assert_eq!(e2m1_decode(e2m1_encode(f32::INFINITY)), E2M1_MAX);
+    assert_eq!(e2m1_decode(e2m1_encode(f32::NEG_INFINITY)), -E2M1_MAX);
+
+    // Slice quantisers reject non-finite activations instead of silently collapsing them.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut values = vec![1.0f32; MAIN_KV_DIM];
+        values[0] = bad;
+        assert!(matches!(
+            quantize_main_kv(&values),
+            Err(KvError::NonFiniteActivation {
+                context: "quantize_main_kv"
+            })
+        ));
+    }
 }
 
 #[test]

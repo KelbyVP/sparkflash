@@ -1,7 +1,7 @@
 {
  "schema": "task-30 tokenizer seam parity evidence v1",
  "recorded_utc": "2026-10-19",
- "method": "Offline tokenizer run of the released image's own tokenizer stack: transformers AutoTokenizer loaded from the served snapshot's tokenizer.json (CPU only; no model weights, no GPU, no vLLM server), plus the released image's vllm/tokenizers/deepseek_v41_encoding.py for chat prompt text. Ids are tokenizer.encode(text, add_special_tokens=False), exactly what vllm/tokenizers/deepseek_v41.py does for chat; for raw completion text the same call equals encode(text, add_special_tokens=True) because this tokenizer's post_processor is ByteLevel. D66 re-tokenized the prompts whose reasoning-effort digits changed (default high 50->75, low 25->50) with the vendored tokenizer.json. Other prompts are the 2026-10-19 recording.",
+ "method": "Offline tokenizer run of the released image's own tokenizer stack: transformers AutoTokenizer loaded from the served snapshot's tokenizer.json (CPU only; no model weights, no GPU, no vLLM server), plus the released image's vllm/tokenizers/deepseek_v41_encoding.py for chat prompt text. Ids are tokenizer.encode(text, add_special_tokens=False), exactly what vllm/tokenizers/deepseek_v41.py does for chat; for raw completion text the same call equals encode(text, add_special_tokens=True) because this tokenizer's post_processor is ByteLevel. D69 re-tokenized the prompts whose reasoning-effort digits changed (default high 50->75, low 25->50) with the vendored tokenizer.json. Other prompts are the 2026-10-19 recording.",
  "served_root": "/root/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170",
  "served_root_host_path_node80": "/home/user/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170",
  "served_root_source": "start-vllm.log lines 443/446/471 (launch recipe of window 2026-10-18)",
@@ -21,7 +21,7 @@
  "vllm_tokenizer_wrapper_sha256": "d6e9cbce7c5f127819452fa5d03dd4f22ad9f136dd202a54b5b31fe42402cae2",
  "vllm_encoding_copy_sha256": "fa501415211cd0e0c9f06ee6033c5466046e293b6153bca6200b70695b88fc73",
  "repo_reference_encoding_sha256": "13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2",
- "fixture_parity_check": "The image's vllm/tokenizers/deepseek_v41_encoding.py matched reference/encoding/tests/test_output_1..5.txt byte-for-byte when fed the reference fixtures with the wrapper's message normalisation (checked offline on 2026-10-19, before D66). test_output_1.txt now follows the checkpoint effort table. The Rust port is golden-tested against the same files.",
+ "fixture_parity_check": "The image's vllm/tokenizers/deepseek_v41_encoding.py matched reference/encoding/tests/test_output_1..5.txt byte-for-byte when fed the reference fixtures with the wrapper's message normalisation (checked offline on 2026-10-19, before D69). test_output_1.txt now follows the checkpoint effort table. The Rust port is golden-tested against the same files.",
  "tokenizer_class_reported_by_transformers": "TokenizersBackend",
  "vocab_size": 128000,
  "bos_token_id": 0,

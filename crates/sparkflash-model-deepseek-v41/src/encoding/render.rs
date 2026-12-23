@@ -49,7 +49,7 @@ pub const TOOL_PARAMETER_TAG_NAME: &str = " parameter";
 
 /// Default numeric budget when the request names no effort.
 ///
-/// The 1017 checkpoint encoder's default is `high` (75). See DECISIONS.md D66.
+/// The 1017 checkpoint encoder's default is `high` (75). See DECISIONS.md D69.
 pub const DEFAULT_EFFORT_SCORE: u8 = 75;
 
 const TOOLS_TEMPLATE: &str = r#"## Tools

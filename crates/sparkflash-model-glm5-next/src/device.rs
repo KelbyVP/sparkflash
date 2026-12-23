@@ -92,21 +92,42 @@ use sparkflash_kernels::cuda_driver::{
     Cuda, DEFAULT_DIRECT_CHUNK_BYTES, DEFAULT_DIRECT_CONCURRENCY, Deviceptr, HostMapped, Kernel,
     RunStream, SideStream,
 };
+use sparkflash_kernels::images;
 use sparkflash_model::{BackendError, StepCost};
-use sparkflash_model_qwen4_exp::device::{
-    CONV_HISTORY, DraftDevice, DraftScratch, GDN_KEY, GDN_QK_ROW, GDN_VALUE, GEMV_MAX_BATCH,
-    GpuDflash2, GpuMat, GpuMatE4m3, MAX_BUDGET_BLOCKS, MAX_SELECTED_TOKENS, TILED_GEMV_BLOCKS,
-    TILED_GEMV_PARTIALS, TILED_GEMV_ROUND, cubin_available, embedded_cubin,
-    embedded_glm_prefill_cubin, embedded_prefill_cubin, gdn_scan_shape, gemv_e4m3, reduce_two_shot,
-    splits_two_shot, tiled_gemv_e4m3_splits, tiled_gemv_splits,
+use sparkflash_ops::dflash::{DraftDevice, DraftScratch, GpuDflash2};
+use sparkflash_ops::gdn::{
+    CONV_HISTORY, GDN_KEY, GDN_QK_ROW, GDN_VALUE, MAX_BUDGET_BLOCKS, MAX_SELECTED_TOKENS,
+    gdn_scan_shape,
 };
+use sparkflash_ops::gemv::{
+    GEMV_MAX_BATCH, GemvDevice, GpuMat, GpuMatE4m3, TILED_GEMV_BLOCKS, TILED_GEMV_PARTIALS,
+    TILED_GEMV_ROUND, gemv_e4m3, tiled_gemv_e4m3_splits, tiled_gemv_splits,
+};
+use sparkflash_ops::tp::{reduce_two_shot, splits_two_shot};
+
+fn cubin_available() -> bool {
+    !images::qwen4_exp_cubin().is_empty()
+}
+
+fn embedded_cubin() -> &'static [u8] {
+    images::qwen4_exp_cubin()
+}
+
+fn embedded_glm_prefill_cubin() -> &'static [u8] {
+    images::glm_prefill_cubin()
+}
+
+fn embedded_prefill_cubin() -> &'static [u8] {
+    images::qwen4_prefill_cubin()
+}
 use sparkflash_weights::linalg::{ScaleGrid, argmax};
 use sparkflash_weights::mhc::HcGeometry;
+use sparkflash_weights::rank_file::SlotCursor;
 use sparkflash_weights::tp::{BitGatherHandle, TpLayout, TpRuntime, Wire};
-use sparkflash_weights::{DType, TensorSpec, WeightSource};
+use sparkflash_weights::{DType, TensorSpec, WeightSource, check_length};
 
 use crate::config::{Glm5NextConfig, IndexerKind, LayerKind, MlpKind};
-use crate::convert::{ConvertedSlot, ConvertedSpecs, expect_slot};
+use crate::convert::{ConvertedIndex, ConvertedSpecs};
 use crate::forward::{INDEX_KEY_NORM_EPS, inverse_sqrt};
 use crate::tensor::{Glm5NextTensorPlan, LM_PREFIX, Split};
 
@@ -795,18 +816,6 @@ pub(crate) trait Sink {
     }
 }
 
-/// A weight's bytes against the length its shapes give, which every sink handed bytes checks.
-pub(crate) fn check_length(key: &str, len: usize, bytes: &[u8]) -> Result<(), BackendError> {
-    if bytes.len() == len {
-        Ok(())
-    } else {
-        Err(refusal(format!(
-            "{key} came to {} bytes where its shapes give {len}",
-            bytes.len()
-        )))
-    }
-}
-
 /// Each weight in its own device allocation, uploaded as it is read.
 struct Direct<'a> {
     stream: &'a RunStream,
@@ -819,7 +828,7 @@ impl Sink for Direct<'_> {
     }
 
     fn weight(&mut self, key: &str, len: usize, bytes: Vec<u8>) -> Result<Deviceptr, BackendError> {
-        check_length(key, len, &bytes)?;
+        check_length(key, len, &bytes).map_err(refusal)?;
         self.memory.upload(self.stream, &bytes)
     }
 
@@ -832,8 +841,7 @@ impl Sink for Direct<'_> {
 /// upload is the next slot of the file's index, which must be the same weight at the same length.
 struct Slab<'a> {
     base: Deviceptr,
-    slots: &'a [ConvertedSlot],
-    next: usize,
+    slots: SlotCursor<'a>,
     stream: &'a RunStream,
     memory: &'a mut Allocations,
 }
@@ -844,8 +852,7 @@ impl Sink for Slab<'_> {
     }
 
     fn weight(&mut self, key: &str, len: usize, _: Vec<u8>) -> Result<Deviceptr, BackendError> {
-        let at = expect_slot(self.slots, self.next, key, len)?.offset;
-        self.next += 1;
+        let at = self.slots.take(key, len).map_err(refusal)?;
         Ok(self.base.offset(at))
     }
 
@@ -1951,7 +1958,7 @@ impl DeviceRank {
         layout: TpLayout,
         cache: LatentCache,
     ) -> Result<Self, BackendError> {
-        let (preamble, index) = crate::convert::read_index(path, layout).map_err(refusal)?;
+        let (preamble, index) = ConvertedIndex::read(path, layout).map_err(refusal)?;
         let specs = ConvertedSpecs::new(&index).map_err(refusal)?;
         let data = usize::try_from(preamble.padded_data_bytes)
             .map_err(|_| refusal("the rank file's data does not fit this machine's range"))?;
@@ -1959,19 +1966,12 @@ impl DeviceRank {
             let base = memory.file(path, preamble.data_offset, data)?;
             let mut sink = Slab {
                 base,
-                slots: &index.slots,
-                next: 0,
+                slots: SlotCursor::new(&index.slots),
                 stream,
                 memory,
             };
             let weights = Uploader::new(&specs, config, layout, &mut sink).weights()?;
-            if sink.next != index.slots.len() {
-                return Err(refusal(format!(
-                    "the rank file holds {} weights, and this configuration loads {}",
-                    index.slots.len(),
-                    sink.next
-                )));
-            }
+            sink.slots.finish().map_err(refusal)?;
             Ok(weights)
         })
     }
@@ -5398,7 +5398,7 @@ impl DeviceRank {
 }
 
 /// The block drafter's launches go on the rank's stream, and its BF16 GEMVs through the rank's.
-impl DraftDevice for DeviceRank {
+impl GemvDevice for DeviceRank {
     fn launch(
         &self,
         kernel: Kernel,
@@ -5433,6 +5433,8 @@ impl DraftDevice for DeviceRank {
     }
 }
 
+impl DraftDevice for DeviceRank {}
+
 /// The rank as the block drafter's device while it scores a block: the rank's launches, GEMVs and
 /// tiled scratch, and the TP collective that sums the sharded drafter's partials as
 /// [DeviceRank::mix_out] sums the model's, into one stream by `mtp_coeffs` (`x + reduced`).
@@ -5442,7 +5444,7 @@ struct Scoring<'r> {
     device_leg: bool,
 }
 
-impl DraftDevice for Scoring<'_> {
+impl GemvDevice for Scoring<'_> {
     fn launch(
         &self,
         kernel: Kernel,
@@ -5450,7 +5452,7 @@ impl DraftDevice for Scoring<'_> {
         block: (u32, u32, u32),
         args: &[u64],
     ) -> Result<(), BackendError> {
-        DraftDevice::launch(self.rank, kernel, grid, block, args)
+        GemvDevice::launch(self.rank, kernel, grid, block, args)
     }
 
     fn gemv(
@@ -5460,13 +5462,15 @@ impl DraftDevice for Scoring<'_> {
         output: Deviceptr,
         rows: usize,
     ) -> Result<(), BackendError> {
-        DraftDevice::gemv(self.rank, matrix, input, output, rows)
+        GemvDevice::gemv(self.rank, matrix, input, output, rows)
     }
 
     fn tiled_scratch(&self) -> (Deviceptr, Deviceptr) {
-        DraftDevice::tiled_scratch(self.rank)
+        GemvDevice::tiled_scratch(self.rank)
     }
+}
 
+impl DraftDevice for Scoring<'_> {
     fn reduce_add(
         &self,
         partial: Deviceptr,

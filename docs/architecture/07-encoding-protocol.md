@@ -5,7 +5,7 @@ other** on the reasoning-effort scale:
 
 | Source | Path | Scale |
 | :--- | :--- | :--- |
-| Python (1017 checkpoint encoder, blob `3c7c357d`) | reference/encoding/encoding.py | low 50, high 75, max 100; default "high" = 75 (D66). SparkFlash also keeps minimal = 50, medium = 75 and xhigh = 75 |
+| Python (1017 checkpoint encoder, blob `3c7c357d`) | reference/encoding/encoding.py | low 50, high 75, max 100; default "high" = 75 (D69). SparkFlash also keeps minimal = 50, medium = 75 and xhigh = 75 |
 | Rust toolkit (deepseek-recipe) | .../deepseek-recipe-encoding-0.1.0/src/v4/dsv41.rs | Low 50, High/Xhigh/(None) 75, Max 100 (dsv41.rs:6-15) |
 | Shared template | both | "Reasoning Effort: {n} (range 1-100, the higher the value, the more thorough the reasoning)\n\n" |
 
@@ -152,7 +152,7 @@ implements the same templates; only the effort table differs.
 
 Note the two-step default: `thinking.then_some(effort.unwrap_or(ReasoningEffort::High))`
 (convert.rs:96). With thinking enabled and no effort given, the rendered line is
-"Reasoning Effort: 75" in both pipelines after D66 (checkpoint `high` is 75, blob `3c7c357d`).
+"Reasoning Effort: 75" in both pipelines after D69 (checkpoint `high` is 75, blob `3c7c357d`).
 The older vendored table rendered Python `high` as 50.
 
 ---
@@ -181,7 +181,7 @@ InferenceOptions).
 for unit tests.** The spec says `1..100, default 75, low=50, high=75, max=100` (spec line 1332) and
 proposes to test against encoding.py test vectors. The 1017 checkpoint encoder (blob `3c7c357d`)
 maps low=50, high=75, max=100, and an absent value is high (75). SparkFlash-RS uses that table on
-every API surface (D66, which amends D46): low/minimal=50, high/medium/xhigh=75, max=100, default 75.
+every API surface (D69, which amends D46): low/minimal=50, high/medium/xhigh=75, max=100, default 75.
 
 **D2 — The spec advertises `reasoning_effort: 1..100` on the REST surface, but the Rust pipeline
 cannot carry an arbitrary integer.** `ReasoningEffort` has exactly four variants

@@ -25,7 +25,7 @@
 //! 3. `enable_thinking` (bool)
 //! 4. the default: thinking on.
 //!
-//! The numeric table is the 1017 checkpoint encoder (blob `3c7c357d`, DECISIONS.md D66):
+//! The numeric table is the 1017 checkpoint encoder (blob `3c7c357d`, DECISIONS.md D69):
 //! low/minimal 50, high/medium/xhigh 75, max 100, and an absent value is high (75).
 //! A test pins the API table to the render default and the seam budget constants.
 
@@ -39,7 +39,7 @@ pub const EFFORT_MAX: u8 = 100;
 /// Score used when effort is absent, null or "high".
 ///
 /// Blob `3c7c357d` maps an absent value to `high` (75). `medium` is the same
-/// score. See DECISIONS.md D66, which amends D46's 25/50/75/100 table.
+/// score. See DECISIONS.md D69, which amends D46's 25/50/75/100 table.
 pub const EFFORT_DEFAULT: u8 = 75;
 /// Score for "low" and "minimal".
 pub const EFFORT_LOW: u8 = 50;

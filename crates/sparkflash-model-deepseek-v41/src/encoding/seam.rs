@@ -121,7 +121,7 @@ use super::{
 
 /// Alias budgets of the 1017 checkpoint encoder (blob `3c7c357d`): low 50,
 /// high 75, max 100. `minimal` uses the low score, and `medium` and `xhigh`
-/// use the high score. See DECISIONS.md D66.
+/// use the high score. See DECISIONS.md D69.
 pub const TEMPLATE_EFFORT_LOW: u8 = 50;
 /// Numeric budget for "high" and "medium", and the encoder's default.
 pub const TEMPLATE_EFFORT_HIGH: u8 = 75;

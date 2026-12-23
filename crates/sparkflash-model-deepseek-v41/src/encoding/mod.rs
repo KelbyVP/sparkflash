@@ -141,7 +141,7 @@ fn default_effort_spec(error: Option<ReasoningEffortError>) -> ReasoningEffortSp
 /// Accepts an integer in 1..=100, the aliases low/minimal=50, high/medium/xhigh=75,
 /// and max=100, or the whole request object (whose reasoning_effort field is used).
 /// Absent values default to 75 (`high`) while thinking, matching the 1017
-/// checkpoint encoder (blob `3c7c357d`, DECISIONS.md D66). With thinking disabled no effort line is rendered. Out-of-range
+/// checkpoint encoder (blob `3c7c357d`, DECISIONS.md D69). With thinking disabled no effort line is rendered. Out-of-range
 /// integers are clamped into 1..=100 and reported through
 /// `ReasoningEffortSpec::error`.
 pub fn resolve_reasoning_effort(
