@@ -40,6 +40,11 @@
 #define SPARK_M4_ACT_E4M3_MAX 448.0f
 #define SPARK_M4_ACT_QUANT_AMAX_FLOOR 1.0e-4f
 
+// IEEE-754 finite check using spark_float_bits (exponent != 0xFF rejects NaN and +/-Inf).
+__device__ __forceinline__ bool spark_act_is_finite_f32(float value) {
+    return ((spark_float_bits(value) >> 23) & 0xFFu) != 0xFFu;
+}
+
 // The ue8m0 code of the reference activation scale for one block whose largest magnitude is amax.
 // The amax floor is inside this helper on purpose: a caller that forgot it would quantise an
 // all-zero block into NaNs, which is the failure the floor exists to prevent.

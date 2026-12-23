@@ -26,11 +26,12 @@
 //!   is 2^ceil(log2(max(amax, 6 * 2^-126) / 6));
 //! * SWA KV uses act_quant_kernel with FP8 E4M3 data, scale_fmt = "ue8m0" and block 32.
 //!
-//! **NaN and infinity policy.** FP4 E2M1 has no NaN or infinity encoding. This codec maps
-//! NaN to +0.0 (sign dropped, payload zero) and clamps both infinities to +/-6, the largest
-//! finite magnitude. That is deterministic, testable, and matches what a saturating cast on
-//! the device does; the reference kernel's behaviour for those inputs is undefined, so the
-//! policy is ours to pin.
+//! **NaN and infinity policy.** FP4 E2M1 has no NaN or infinity encoding. The low-level scalar
+//! codec [e2m1_encode] maps NaN to +0.0 (sign dropped, payload zero) and clamps both infinities
+//! to +/-6, matching a saturating scalar cast on the device. The slice quantisers
+//! ([quantize_main_kv], [quantize_indexer_k], and [quantize_swa_slot]) reject any non-finite
+//! activation (NaN or +/-Infinity) with [KvError::NonFiniteActivation] so upstream numerical
+//! faults are surfaced instead of silently collapsed into finite KV entries.
 
 use crate::error::KvError;
 use crate::layout::{
@@ -424,6 +425,9 @@ impl std::fmt::Debug for SwaKvSlot {
 /// Returns KvError::InvalidLength when the slice is not exactly 512 values.
 pub fn quantize_main_kv(values: &[f32]) -> Result<MainKvEntry, KvError> {
     check_len("main kv values", MAIN_KV_DIM, values.len())?;
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(KvError::NonFiniteActivation { context: "quantize_main_kv" });
+    }
     let mut entry = MainKvEntry::default();
     let mut codes = [0u8; MAIN_KV_DIM];
     for group in 0..MAIN_KV_DIM / MAIN_KV_SCALE_GROUP {
@@ -464,6 +468,9 @@ pub fn dequantize_main_kv(entry: &MainKvEntry, out: &mut [f32]) -> Result<(), Kv
 /// Returns KvError::InvalidLength when the slice is not exactly 128 values.
 pub fn quantize_indexer_k(values: &[f32]) -> Result<IndexerKEntry, KvError> {
     check_len("indexer k values", INDEXER_K_DIM, values.len())?;
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(KvError::NonFiniteActivation { context: "quantize_indexer_k" });
+    }
     let mut entry = IndexerKEntry::default();
     let mut codes = [0u8; INDEXER_K_DIM];
     for group in 0..INDEXER_K_DIM / INDEXER_K_SCALE_GROUP {
@@ -505,6 +512,9 @@ pub fn dequantize_indexer_k(entry: &IndexerKEntry, out: &mut [f32]) -> Result<()
 /// Returns KvError::InvalidLength when the slice is not exactly 512 values.
 pub fn quantize_swa_slot(values: &[f32]) -> Result<SwaKvSlot, KvError> {
     check_len("swa slot values", SWA_SLOT_DIM, values.len())?;
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(KvError::NonFiniteActivation { context: "quantize_swa_slot" });
+    }
     let mut slot = SwaKvSlot::default();
     for group in 0..SWA_SLOT_DIM / SWA_FP8_SCALE_GROUP {
         let block = &values[group * SWA_FP8_SCALE_GROUP..(group + 1) * SWA_FP8_SCALE_GROUP];
@@ -563,5 +573,41 @@ mod tests {
         assert_eq!(e2m1_encode(f32::INFINITY), 0x7);
         assert_eq!(e2m1_encode(f32::NEG_INFINITY), 0xF);
         assert_eq!(e2m1_encode(-f32::INFINITY), 0xF);
+    }
+}
+
+
+#[cfg(test)]
+mod nan_guard_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_nan_and_infinity_across_all_three_kv_quantizers() {
+        for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut main_buf = [0.25f32; MAIN_KV_DIM];
+            main_buf[17] = bad;
+            assert!(matches!(
+                quantize_main_kv(&main_buf),
+                Err(KvError::NonFiniteActivation { context: "quantize_main_kv" })
+            ));
+
+            let mut idx_buf = [0.25f32; INDEXER_K_DIM];
+            idx_buf[63] = bad;
+            assert!(matches!(
+                quantize_indexer_k(&idx_buf),
+                Err(KvError::NonFiniteActivation { context: "quantize_indexer_k" })
+            ));
+
+            let mut swa_buf = [0.25f32; SWA_SLOT_DIM];
+            swa_buf[511] = bad;
+            assert!(matches!(
+                quantize_swa_slot(&swa_buf),
+                Err(KvError::NonFiniteActivation { context: "quantize_swa_slot" })
+            ));
+        }
+
+        // Finite activations continue to quantize and round-trip cleanly
+        let good_main = [1.5f32; MAIN_KV_DIM];
+        assert!(quantize_main_kv(&good_main).is_ok());
     }
 }

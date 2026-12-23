@@ -86,10 +86,10 @@ use sparkflash_model::{
     BackendError, Capabilities, DepthPolicy, ModelBackend, ModelDescriptor, ModelSession, Sampling,
     Speculation, StepOutput,
 };
-use sparkflash_weights::WeightSource;
 use sparkflash_weights::linalg::ScaleGrid;
 use sparkflash_weights::safetensors::{INDEX_NAME, SafeTensorsSource};
 use sparkflash_weights::tp::{TpLayout, TpRuntime};
+use sparkflash_weights::{WeightSource, check_length};
 
 use crate::config::{LayerKind, Qwen4ExpConfig};
 use crate::ple::PleTable;
@@ -100,16 +100,18 @@ mod blocks;
 mod dflash;
 mod fused;
 mod prefill;
-mod tp;
+pub(crate) mod tp;
 
 use dflash::DFLASH2_STEP_COST;
-pub use dflash::{DraftDevice, DraftScratch, GpuDflash2, embedded_dflash2_cubin, gemv_e4m3};
+pub use dflash::embedded_dflash2_cubin;
 pub use prefill::{
     ATTENTION_CHUNK, CONV_HISTORY, DEFAULT_PREFILL_CHUNK, DENSE_ROWS, GDN_KEY, GDN_QK_ROW,
     GDN_VALUE, MAX_PREFILL_CHUNK, MIN_PREFILL_CHUNK, PrefillPlan, TOKEN_PREFILL_CHUNK,
     embedded_glm_prefill_cubin, embedded_prefill_cubin, gdn_scan_shape,
 };
-use prefill::{PrefillKernels, PrefillScratch};
+use prefill::{PrefillKernels, PrefillScratch, Projection};
+pub use sparkflash_ops::dflash::{DraftDevice, DraftScratch, GpuDflash2};
+pub use sparkflash_ops::gemv::gemv_e4m3;
 pub use tp::{reduce_two_shot, splits_two_shot};
 
 /// Whether `SPARKFLASH_QWEN4_PROBE=hash` asks every probe for a hash of its buffer's bytes
@@ -203,12 +205,6 @@ mod prof {
     }
 }
 
-/// The cubin build.rs embeds. Empty on a CPU-only build.
-#[cfg(sparkflash_qwen4_cubin)]
-const QWEN4_CUBIN: &[u8] = include_bytes!(env!("SPARKFLASH_QWEN4_CUBIN"));
-#[cfg(not(sparkflash_qwen4_cubin))]
-const QWEN4_CUBIN: &[u8] = &[];
-
 /// The QSA selection buffer the attention kernel reserves, in tokens.
 ///
 /// Mirrors Q4E_MAX_SELECTED in kernels/qwen4_exp_sm121.cu. The released configuration selects at
@@ -218,6 +214,9 @@ pub const MAX_SELECTED_TOKENS: usize = 2304;
 
 /// Per-row activation buffers a session exposes to a batch, in one canonical order.
 const SCRATCH_SLOTS: usize = 48;
+
+/// The slot of [DeviceSequence::scratch_pointers] that is `gemm_partials`.
+const PARTIALS_SLOT: usize = 42;
 
 /// The query heads q4e_attn_group computes together (Q4E_ATTN_GROUP).
 pub const ATTN_GROUP_HEADS: usize = 4;
@@ -262,11 +261,8 @@ pub const MAX_INDEXER_HEAD_DIM: usize = 128;
 /// Tokens the token GEMM's tile holds (QG_TOKENS); a wider chunk goes through it in slices.
 const GEMM_TILE_TOKENS: usize = 128;
 
-/// Above this many tokens the dense BF16 projections switch from the register-tiled GEMV to the
-/// shared-memory GEMM. The GEMV keeps one accumulator per token, so it re-reads a matrix once per
-/// eight tokens; the GEMM stages the chunk's activations and reads a weight tile once, which is
-/// why prefill wants the larger chunk and decode still wants the GEMV.
-pub const GEMV_MAX_BATCH: usize = 8;
+use sparkflash_ops::gemv::tiled_operands;
+pub use sparkflash_ops::gemv::{GEMV_MAX_BATCH, TILED_GEMV_BLOCKS, TILED_GEMV_PARTIALS};
 
 /// Below this many tokens the GEMM's fixed 128-token tile wastes more work than the extra weight
 /// passes it saves: the GEMV is then run once per eight tokens instead. At the tile size the
@@ -277,54 +273,46 @@ const GEMM_MIN_BATCH: usize = 64;
 /// model has at the default chunk width, and the launchers clamp their segment counts to fit.
 const GEMM_PARTIAL_FLOATS: usize = 4 << 20;
 
-/// Blocks a tiled decode GEMV (q4e_gemv_tiled_bf16 and the hyper passes) aims for: four on each
-/// SM of a 48-SM part. A matrix with fewer 32-row tiles splits its inner dimension to get there.
-pub const TILED_GEMV_BLOCKS: usize = 192;
+/// Arrival counters after the partials of every `gemm_partials` region, so they go wherever the
+/// region is swapped or carved: one for each tile of a split few-row launch, which counts its
+/// slices in and whose last slice resets it (q4p_last_slice). Zero between launches.
+const GEMM_SPLIT_TICKETS: usize = GEMM_PARTIAL_FLOATS / 256;
 
-/// Floats of split sums a tiled GEMV can need: a split launch has fewer than
-/// 2 x TILED_GEMV_BLOCKS blocks, each holding 32 rows of up to GEMV_MAX_BATCH tokens.
-pub const TILED_GEMV_PARTIALS: usize = 2 * TILED_GEMV_BLOCKS * GEMV_MAX_BATCH * 32;
-const _: () = assert!(TILED_GEMV_PARTIALS <= GEMM_PARTIAL_FLOATS);
+/// The words a `gemm_partials` region holds: its partials, then its tickets.
+const GEMM_PARTIAL_REGION: usize = GEMM_PARTIAL_FLOATS + GEMM_SPLIT_TICKETS;
 
-/// The narrowest activation row the plain decode GEMV goes tiled at. Below it a verify's eight
-/// rows stay in L1 and the one-warp-a-row kernel is at the weight bandwidth; above it they come
-/// from L2 once per output row.
-const TILED_GEMV_MIN_COLUMNS: usize = 4096;
-
-/// Columns a tiled decode GEMV block takes a round: one 16-byte chunk a lane, eight BF16 weights
-/// or sixteen E4M3 ones.
-pub const TILED_GEMV_ROUND: usize = 256;
-/// Columns an E4M3 tiled decode GEMV block takes a round: one 16-byte chunk a lane, sixteen codes.
-pub const TILED_GEMV_E4M3_ROUND: usize = 512;
-
-/// How many blocks a tiled decode GEMV over `tiles` tiles of 32 rows splits its `columns` into -
-/// a function of the shape alone, never the batch, so a row's sum is the same chain at one token
-/// and at a verify's eight. The splits share the 256-column rounds evenly and none is empty.
-#[must_use]
-pub fn tiled_gemv_splits(tiles: usize, columns: usize) -> usize {
-    split_rounds(tiles, columns.div_ceil(TILED_GEMV_ROUND))
+/// A `gemm_partials` region's tickets.
+fn split_tickets(partials: Deviceptr) -> Deviceptr {
+    partials.offset(GEMM_PARTIAL_FLOATS * 4)
 }
 
-/// `tiled_gemv_splits` for an E4M3 matrix, whose rounds are 512 columns.
-#[must_use]
-pub fn tiled_gemv_e4m3_splits(tiles: usize, columns: usize) -> usize {
-    split_rounds(tiles, columns.div_ceil(TILED_GEMV_E4M3_ROUND))
-}
-
-fn split_rounds(tiles: usize, rounds: usize) -> usize {
-    if tiles >= TILED_GEMV_BLOCKS || rounds <= 1 {
-        return 1;
+/// Zero the tickets of the `gemm_partials` regions `count` regions apart from `first` on
+/// `stream`, and wait: a fresh allocation's are whatever it held.
+fn zero_split_tickets(
+    cuda: &Cuda,
+    stream: &RunStream,
+    zero: Kernel,
+    first: Deviceptr,
+    count: usize,
+) -> Result<(), String> {
+    for region in 0..count {
+        let tickets = split_tickets(first.offset(region * GEMM_PARTIAL_REGION * 4));
+        cuda.launch_on(
+            stream,
+            zero,
+            (GEMM_SPLIT_TICKETS.div_ceil(256) as u32, 1, 1),
+            (256, 1, 1),
+            &[tickets.0, GEMM_SPLIT_TICKETS as u64],
+        )?;
     }
-    let wanted = TILED_GEMV_BLOCKS.div_ceil(tiles).min(rounds);
-    rounds.div_ceil(rounds.div_ceil(wanted))
+    cuda.synchronize_stream(stream)
 }
 
-/// Whether the tiled decode GEMV can read these operands: 16-byte aligned rows of `columns`
-/// values, a whole number of 16-byte chunks long. Scratch rows are always aligned; the check
-/// guards a weight sliced out of a larger allocation.
-fn tiled_operands(pointers: &[Deviceptr], columns: usize) -> bool {
-    columns.is_multiple_of(8) && pointers.iter().all(|pointer| pointer.0.is_multiple_of(16))
-}
+pub use sparkflash_ops::gemv::{
+    TILED_GEMV_E4M3_ROUND, TILED_GEMV_MIN_COLUMNS, TILED_GEMV_ROUND, tiled_gemv_e4m3_splits,
+    tiled_gemv_splits,
+};
+const _: () = assert!(TILED_GEMV_PARTIALS <= GEMM_PARTIAL_FLOATS);
 
 /// Whether this build embeds a Qwen4-Exp cubin.
 ///
@@ -332,7 +320,7 @@ fn tiled_operands(pointers: &[Deviceptr], columns: usize) -> bool {
 /// checks this first and skips rather than failing the whole suite on a workstation.
 #[must_use]
 pub fn cubin_available() -> bool {
-    !QWEN4_CUBIN.is_empty()
+    !embedded_cubin().is_empty()
 }
 
 /// The cubin this build embeds.
@@ -342,101 +330,10 @@ pub fn cubin_available() -> bool {
 /// a wrong index from it is otherwise only visible as a panic two hundred lines away.
 #[must_use]
 pub fn embedded_cubin() -> &'static [u8] {
-    QWEN4_CUBIN
+    sparkflash_kernels::images::qwen4_exp_cubin()
 }
 
-/// One uploaded BF16 matrix, `[rows][columns]` row-major.
-#[derive(Debug, Clone, Copy)]
-pub struct GpuMat {
-    /// The matrix's first element on the device.
-    pub pointer: Deviceptr,
-    /// Output rows the matrix holds.
-    pub rows: usize,
-    /// Values in a row, which is the inner dimension a GEMV walks.
-    pub columns: usize,
-}
-
-/// One matrix as E4M3 codes with one f32 scale a row (`q4e_quantize_e4m3_rows`): the drafter's
-/// projections and the copy of the head drafts score with. Half the BF16's bytes, and only drafts
-/// read it, which a verify checks against the BF16 model.
-#[derive(Debug, Clone, Copy)]
-pub struct GpuMatE4m3 {
-    /// The matrix's E4M3 codes on the device, `[rows][columns]` with a byte a value.
-    pub weight: Deviceptr,
-    /// One f32 scale a row, the factor the codes were quantized with.
-    pub scales: Deviceptr,
-    /// Output rows the matrix holds.
-    pub rows: usize,
-    /// Values in a row, which is the inner dimension a GEMV walks.
-    pub columns: usize,
-}
-
-impl GpuMatE4m3 {
-    /// An E4M3 copy of an uploaded BF16 matrix, quantized on the device by `quantize`
-    /// (`q4e_quantize_e4m3_rows`), its bytes added to `total`. The quantization runs on the
-    /// default stream and has finished when this returns, so `matrix` must be on the device by
-    /// the call; the caller frees the copy ([Self::free]).
-    ///
-    /// # Errors
-    /// When the rows are not whole 16-byte runs of codes, or the device refuses an allocation or
-    /// the launch.
-    pub fn quantize(
-        cuda: &Cuda,
-        quantize: Kernel,
-        matrix: &GpuMat,
-        total: &mut usize,
-    ) -> Result<Self, String> {
-        // The tiled GEMV reads a row sixteen codes at a time.
-        if !matrix.columns.is_multiple_of(16) {
-            return Err(format!(
-                "a [{}, {}] matrix has no whole 16-byte E4M3 rows",
-                matrix.rows, matrix.columns
-            ));
-        }
-        let weight = cuda.alloc(matrix.rows * matrix.columns, total)?;
-        let scales = cuda
-            .alloc(matrix.rows * 4, total)
-            .inspect_err(|_| cuda.free_buffers(&[&weight]))?;
-        let quantized = Self {
-            weight,
-            scales,
-            rows: matrix.rows,
-            columns: matrix.columns,
-        };
-        const WARPS: usize = 8;
-        let launched = cuda
-            .launch(
-                quantize,
-                (matrix.rows.div_ceil(WARPS) as u32, 1, 1),
-                ((WARPS * 32) as u32, 1, 1),
-                &[
-                    matrix.pointer.0,
-                    weight.0,
-                    scales.0,
-                    matrix.rows as u64,
-                    matrix.columns as u64,
-                ],
-            )
-            // Loading runs on the default stream and a session's stream is not ordered against
-            // it, so the quantization has to finish before the first forward can read the copy.
-            .and_then(|()| {
-                cuda.synchronize()
-                    .map_err(|error| format!("the E4M3 quantization did not finish: {error}"))
-            });
-        match launched {
-            Ok(()) => Ok(quantized),
-            Err(error) => {
-                quantized.free(cuda);
-                Err(error)
-            }
-        }
-    }
-
-    /// Frees the codes and scales; nothing may run on them after.
-    pub fn free(&self, cuda: &Cuda) {
-        cuda.free_buffers(&[&self.weight, &self.scales]);
-    }
-}
+pub use sparkflash_ops::gemv::{GpuMat, GpuMatE4m3};
 
 /// One uploaded NVFP4 expert matrix and its two per-tensor scales.
 #[derive(Debug, Clone, Copy)]
@@ -625,16 +522,16 @@ struct Kernels {
 
 impl Kernels {
     fn load(cuda: &Cuda, gdn_stage_bytes: u32) -> Result<Self, String> {
-        if QWEN4_CUBIN.is_empty() {
+        if embedded_cubin().is_empty() {
             return Err(
                 "this build has no Qwen4-Exp cubin: rebuild on a host with nvcc (or set \
                  SPARKFLASH_NVCC) so build.rs compiles \
-                 crates/sparkflash-model-qwen4-exp/kernels/qwen4_exp_sm121.cu"
+                 kernels/qwen4_exp_sm121.cu"
                     .to_owned(),
             );
         }
         fn named(cuda: &Cuda, name: &'static str) -> Result<Kernel, String> {
-            let (_, kernel) = cuda.load_named(QWEN4_CUBIN, name)?;
+            let (_, kernel) = cuda.load_named(embedded_cubin(), name)?;
             Ok(kernel)
         }
         /// A handle that reserves `shared` bytes of dynamic shared memory per launch, falling back
@@ -643,7 +540,7 @@ impl Kernels {
             if shared == 0 {
                 return named(cuda, name);
             }
-            match cuda.load_named_shared(QWEN4_CUBIN, name, shared) {
+            match cuda.load_named_shared(embedded_cubin(), name, shared) {
                 Ok((_, kernel)) => Ok(kernel),
                 Err(error) => {
                     eprintln!("{name}: {shared} bytes of shared memory refused ({error}); global");
@@ -690,7 +587,7 @@ impl Kernels {
             // Their buffers live only in the dynamic reservation, so a refusal means q4e_attn.
             attn_group: ATTN_GROUP_KERNELS.map(|(heads, name)| {
                 let bytes = attn_group_shared_bytes(heads);
-                cuda.load_named_shared(QWEN4_CUBIN, name, bytes)
+                cuda.load_named_shared(embedded_cubin(), name, bytes)
                     .map_err(|error| {
                         eprintln!(
                             "{name}: {bytes} bytes of shared memory refused ({error}); q4e_attn"
@@ -748,18 +645,6 @@ pub(crate) trait Sink {
     fn nvfp4_scalars(&mut self, scale_2: f32, input_scale: f32) -> Result<(f32, f32), String>;
 }
 
-/// A weight's bytes against the length its shapes give, which every sink handed bytes checks.
-pub(crate) fn check_length(key: &str, len: usize, bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() == len {
-        Ok(())
-    } else {
-        Err(format!(
-            "{key} came to {} bytes where its shapes give {len}",
-            bytes.len()
-        ))
-    }
-}
-
 /// Each weight in its own device allocation, uploaded as it is read.
 pub(crate) struct Direct<'a> {
     pub(crate) cuda: &'a Cuda,
@@ -788,6 +673,7 @@ impl Sink for Direct<'_> {
 }
 
 /// The checkpoint walk: each upload goes to the sink in the order the model is built.
+#[allow(dead_code)]
 pub(crate) struct Uploader<'a> {
     /// The context [Uploader::mat_e4m3] quantizes on; unset for the host-only convert walks.
     cuda: Option<&'a Cuda>,
@@ -837,6 +723,7 @@ impl Part {
     }
 }
 
+#[allow(dead_code)]
 impl<'a> Uploader<'a> {
     pub(crate) fn new(cuda: &'a Cuda, sink: &'a mut dyn Sink) -> Self {
         Self {
@@ -1261,20 +1148,11 @@ impl GpuWeights {
     }
 }
 
-/// The weight walk: each upload goes to the uploader's sink in the model's order.
-pub(crate) fn build_weights(
-    uploader: &Uploader<'_>,
-    directory: &Path,
-    source: &dyn WeightSource,
-    config: &Qwen4ExpConfig,
-) -> Result<GpuWeights, String> {
-    build_shard(uploader, directory, source, config, tp::Shard::WHOLE)
-}
-
-/// [build_weights] for one rank's `shard` of the model: its share of every attention block's
-/// heads, every GDN block's key and value heads and every expert's width, and the rest whole
-/// ([tp::rank_config] describes the shares). `config` is the whole model's.
-fn build_shard(
+/// The weight walk: each upload goes to the uploader's sink in the model's order, for one rank's
+/// `shard` of the model - its share of every attention block's heads, every GDN block's key and
+/// value heads and every expert's width, and the rest whole ([tp::rank_config] describes the
+/// shares). `config` is the whole model's; [tp::Shard::WHOLE] is the whole model.
+pub(crate) fn build_shard(
     uploader: &Uploader<'_>,
     directory: &Path,
     source: &dyn WeightSource,
@@ -1821,7 +1699,7 @@ impl Qwen4ExpDeviceBackend {
         Self::open_inner(
             checkpoint,
             context_limit,
-            PrefillPlan::from_env(),
+            PrefillPlan::from_env()?,
             Some(rank_file),
             None,
         )
@@ -1866,7 +1744,7 @@ impl Qwen4ExpDeviceBackend {
         Self::open_inner(
             checkpoint,
             context_limit,
-            PrefillPlan::from_env(),
+            PrefillPlan::from_env()?,
             None,
             None,
         )
@@ -1891,8 +1769,52 @@ impl Qwen4ExpDeviceBackend {
         Self::open_inner(
             checkpoint,
             context_limit,
-            PrefillPlan::from_env(),
+            PrefillPlan::from_env()?,
             None,
+            Some(tp),
+        )
+    }
+
+    /// [Self::open_rank] over rank `tp.rank()`'s converted file instead of the checkpoint's
+    /// tensors: one parallel read into one allocation. The file holds the rank's share, so it
+    /// must have been written for the same `tp.world()` (see
+    /// [crate::convert::convert_rank]). The checkpoint directory is still the configuration,
+    /// tokenizer and host-paged PLE source.
+    ///
+    /// # Errors
+    /// Everything [Self::open_rank] refuses, and a rank file of another world or rank.
+    pub fn open_rank_converted(
+        checkpoint: &Path,
+        context_limit: usize,
+        tp: TpRuntime,
+        rank_file: &Path,
+    ) -> Result<Self, BackendError> {
+        Self::open_inner(
+            checkpoint,
+            context_limit,
+            PrefillPlan::from_env()?,
+            Some(rank_file),
+            Some(tp),
+        )
+    }
+
+    /// [Self::open_rank_converted] with an explicit prefill plan, so a test can pin the chunk
+    /// width.
+    ///
+    /// # Errors
+    /// Everything [Self::open_rank_converted] refuses.
+    pub fn open_with_prefill_rank_converted(
+        checkpoint: &Path,
+        context_limit: usize,
+        prefill: PrefillPlan,
+        tp: TpRuntime,
+        rank_file: &Path,
+    ) -> Result<Self, BackendError> {
+        Self::open_inner(
+            checkpoint,
+            context_limit,
+            prefill,
+            Some(rank_file),
             Some(tp),
         )
     }
@@ -2001,12 +1923,12 @@ impl Qwen4ExpDeviceBackend {
         // The checkpoint is checked before the build is: a wrong context limit or a malformed
         // configuration is a fact about the request, and reporting it should not depend on whether
         // this binary happens to carry a cubin.
-        if QWEN4_CUBIN.is_empty() {
+        if embedded_cubin().is_empty() {
             return Err(BackendError::new(
                 "qwen4_device",
                 "this build has no Qwen4-Exp sm_121 cubin. Rebuild with nvcc available (or \
                  SPARKFLASH_NVCC pointing at it) so build.rs compiles \
-                 crates/sparkflash-model-qwen4-exp/kernels/qwen4_exp_sm121.cu.",
+                 kernels/qwen4_exp_sm121.cu.",
             ));
         }
         let cuda = Cuda::load()
@@ -2053,27 +1975,29 @@ impl Qwen4ExpDeviceBackend {
         // The rank's kernels run on its share; the walk reads the whole tensors and keeps it.
         let local = tp::rank_config(&config, shard)
             .map_err(|error| BackendError::new("qwen4_tp", error))?;
-        if shard.world > 1 && converted.is_some() {
-            return Err(BackendError::new(
-                "qwen4_tp",
-                "a converted rank file holds the TP=1 weights; a sharded rank reads its share from \
-                 the checkpoint (unset SPARKFLASH_QWEN_CONVERTED_DIR)",
-            ));
-        }
-        let weights = match converted {
-            Some(path) => crate::convert::load_converted(&cuda, &config, &directory, path, &source)
+        let weights =
+            match converted {
+                Some(path) => crate::convert::load_converted(
+                    &cuda,
+                    &config,
+                    &directory,
+                    path,
+                    &source,
+                    TpLayout {
+                        rank: shard.rank,
+                        world_size: shard.world,
+                    },
+                )
                 .map_err(|error| {
                     BackendError::new(
                         "qwen4_weights",
                         format!("converted rank {}: {error}", path.display()),
                     )
                 })?,
-            None => {
-                GpuWeights::upload(&cuda, &directory, &source, &config, shard).map_err(|error| {
-                    BackendError::new("qwen4_device", format!("weight upload: {error}"))
-                })?
-            }
-        };
+                None => GpuWeights::upload(&cuda, &directory, &source, &config, shard).map_err(
+                    |error| BackendError::new("qwen4_device", format!("weight upload: {error}")),
+                )?,
+            };
         // The GDN recurrence's state is one head's `key_dim x value_dim` floats; staging it in
         // shared memory turns three global trips per token into three per chunk.
         let stage =
@@ -2082,7 +2006,7 @@ impl Qwen4ExpDeviceBackend {
             .map_err(|error| BackendError::new("qwen4_device", format!("kernel load: {error}")))?;
         // A configured drafter that cannot be loaded is refused rather than served without: the
         // caller asked for it by name.
-        let dflash = GpuDflash2::from_env(&cuda, &config, &weights.lm_head)?;
+        let dflash = dflash::load_dflash_from_env(&cuda, &config, &weights.lm_head)?;
         // One line, because a run that silently drafts nothing is indistinguishable from one whose
         // drafter failed to resolve: the flag and the cache are the two knobs that decide it.
         match (&dflash, crate::dflash::drafter_directory()) {
@@ -2286,13 +2210,7 @@ pub fn descriptor_for(config: &Qwen4ExpConfig, context: usize) -> ModelDescripto
         context_tokens: context.min(config.max_position_embeddings),
         max_output_tokens: crate::MAX_OUTPUT_TOKENS,
         vocab_size: config.vocab_size,
-        capabilities: Capabilities {
-            tools: true,
-            thinking: true,
-            reasoning_effort: true,
-            vision: false,
-            constrained: false,
-        },
+        capabilities: Capabilities::ALL,
     }
 }
 
@@ -2309,6 +2227,12 @@ struct DeviceSequence {
     /// Recorded after the embed that reads the token slab, the same way.
     tokens_staged: StagingFence,
     position: usize,
+    /// Every token this sequence has forwarded, oldest first: every prefill's fresh tokens and
+    /// every decode's. The serving adapter may keep the sequence between requests and hand it a
+    /// prompt that starts with these ([ModelSession::reusable_prefix]).
+    consumed: Vec<u32>,
+    /// How many of the last prefill's tokens its caches already held, for the request's usage.
+    prefill_cached: usize,
     /// Floats per token in the indexer's block-score row; the chunk's score grid strides by it.
     score_stride: usize,
     /// Each sparse layer's BF16 key cache, `context_limit * kv_proj_width` elements; the MTP
@@ -2882,10 +2806,31 @@ impl DeviceSequence {
         Ok(())
     }
 
+    /// The K split [Self::gemm_tokens] gives `matrix` over a run of `batch` tokens.
+    pub(super) fn token_split(&self, matrix: &GpuMat, batch: usize) -> usize {
+        // A block computes an 8 x 8 tile of (row, token) per thread, so a matrix with few rows
+        // leaves the GPU almost entirely idle: the hyper-connection's 320-row down projection is
+        // 640 threads, five blocks on forty-eight SMs, and measured 0.67 ms for a 6.5 MiB read
+        // that should take a fortieth of that. Splitting the inner dimension over blockIdx.y and
+        // reducing the slices costs one extra read of a few hundred kilobytes and fills the GPU.
+        let split_for = if self.backend.prefill.decode {
+            GEMM_TILE_TOKENS
+        } else {
+            batch
+        };
+        let price = (matrix.rows.div_ceil(64) * split_for.div_ceil(64)).max(1);
+        let budget = (GEMM_PARTIAL_FLOATS / (split_for * matrix.rows).max(1)).max(1);
+        (96 / price)
+            .clamp(1, (matrix.columns / 32).max(1))
+            .min(budget)
+    }
+
     /// The shared-memory token GEMM over `runs` runs of `batch` tokens (at most
-    /// GEMM_TILE_TOKENS) laid end to end, as few launches as the partials allow. A run's K split
-    /// is chosen from its own `batch`, so each token gets the bits a launch of its run alone
-    /// would give it.
+    /// GEMM_TILE_TOKENS) laid end to end, as few launches as the partials allow. A token's sums
+    /// depend on the K split and nothing else in the launch. With the decode steps on the chunk
+    /// path ([prefill::PrefillPlan::decode]) the split is a whole tile's whatever the run's width,
+    /// so a token gets the bits it gets in any run; otherwise it is chosen from the run's own
+    /// `batch`, the bits a launch of its run alone would give it.
     #[allow(clippy::too_many_arguments)]
     fn gemm_tokens(
         &self,
@@ -2897,54 +2842,61 @@ impl DeviceSequence {
         epilogue: u32,
         scale: f32,
     ) -> Result<(), BackendError> {
-        // A block computes an 8 x 8 tile of (row, token) per thread, so a matrix with few rows
-        // leaves the GPU almost entirely idle: the hyper-connection's 320-row down projection is
-        // 640 threads, five blocks on forty-eight SMs, and measured 0.67 ms for a 6.5 MiB read
-        // that should take a fortieth of that. Splitting the inner dimension over blockIdx.y and
-        // reducing the slices costs one extra read of a few hundred kilobytes and fills the GPU.
-        let price = (matrix.rows.div_ceil(64) * batch.div_ceil(64)).max(1);
-        let budget = (GEMM_PARTIAL_FLOATS / (batch * matrix.rows).max(1)).max(1);
-        let segments = (96 / price)
-            .clamp(1, (matrix.columns / 32).max(1))
-            .min(budget);
+        let segments = self.token_split(matrix, batch);
         let partials = if segments > 1 {
             self.gemm_partials.0
         } else {
             0_u64
         };
         let count = batch * matrix.rows;
-        // The runs whose slices fit the partials at once.
+        // A few rows take q4p_gemm_rows, the same sums a thread an output, whose split tiles add
+        // their slices themselves: one ticket a 128-output tile of a run.
+        let rows_kernel = batch < GEMM_MIN_BATCH;
+        // The runs whose slices fit the partials, and their tiles the tickets, at once. A run
+        // alone always fits both: its split slices take `segments * count` partials, so at most
+        // GEMM_PARTIAL_FLOATS / 256 128-output tiles.
         let per_launch = if segments > 1 {
-            (GEMM_PARTIAL_FLOATS / (segments * count)).max(1)
+            let fit = (GEMM_PARTIAL_FLOATS / (segments * count)).max(1);
+            if rows_kernel {
+                fit.min((GEMM_SPLIT_TICKETS / count.div_ceil(128)).max(1))
+            } else {
+                fit
+            }
         } else {
             runs
         };
+        let tickets = split_tickets(self.gemm_partials).0;
         let mut done = 0usize;
         while done < runs {
             let launched = per_launch.min(runs - done);
             let output = output.offset(done * count * 4);
+            let (kernel, blocks) = if rows_kernel {
+                (self.backend.kernels.prefill.gemm_rows, count.div_ceil(128))
+            } else {
+                (self.backend.kernels.gemm_bf16, matrix.rows.div_ceil(64))
+            };
+            let args = [
+                matrix.pointer.0,
+                input.offset(done * batch * matrix.columns * 4).0,
+                output.0,
+                matrix.rows as u64,
+                matrix.columns as u64,
+                batch as u64,
+                epilogue as u64,
+                u64::from(scale.to_bits()),
+                segments as u64,
+                partials,
+                tickets,
+            ];
+            // q4e_gemm_bf16 takes no tickets.
+            let arity = if rows_kernel { 11 } else { 10 };
             self.launch(
-                self.backend.kernels.gemm_bf16,
-                (
-                    matrix.rows.div_ceil(64) as u32,
-                    segments as u32,
-                    launched as u32,
-                ),
+                kernel,
+                (blocks as u32, segments as u32, launched as u32),
                 (128, 1, 1),
-                &[
-                    matrix.pointer.0,
-                    input.offset(done * batch * matrix.columns * 4).0,
-                    output.0,
-                    matrix.rows as u64,
-                    matrix.columns as u64,
-                    batch as u64,
-                    epilogue as u64,
-                    u64::from(scale.to_bits()),
-                    segments as u64,
-                    partials,
-                ],
+                &args[..arity],
             )?;
-            if segments > 1 {
+            if segments > 1 && !rows_kernel {
                 self.launch(
                     self.backend.kernels.gemm_reduce,
                     (count.div_ceil(256).max(1) as u32, launched as u32, 1),
@@ -3005,10 +2957,12 @@ impl DeviceSequence {
         output: Deviceptr,
         batch: usize,
     ) -> Result<(), BackendError> {
+        // A forward on the chunk path takes the chunk's GEMM at every row count, so a decode
+        // step's row gets the bits the same row gets in a prompt chunk.
+        if batch >= GEMM_MIN_BATCH || self.chunk_path(batch) {
+            return self.gemm(matrix, input, output, batch, 0, 1.0);
+        }
         if batch > GEMV_MAX_BATCH {
-            if batch >= GEMM_MIN_BATCH {
-                return self.gemm(matrix, input, output, batch, 0, 1.0);
-            }
             return self.gemv_grouped(matrix, input, output, batch);
         }
         if matrix.columns >= TILED_GEMV_MIN_COLUMNS
@@ -3066,12 +3020,18 @@ impl DeviceSequence {
         y3: Deviceptr,
         batch: usize,
     ) -> Result<(), BackendError> {
-        if batch > GEMV_MAX_BATCH {
-            if batch >= GEMM_MIN_BATCH {
-                self.gemm(m0, input, y0, batch, 0, 1.0)?;
-                self.gemm(m1, input, y1, batch, 0, 1.0)?;
-                self.gemm(m2, input, y2, batch, 0, 1.0)?;
-                self.gemm(m3, input, y3, batch, 0, 1.0)?;
+        if batch > GEMV_MAX_BATCH || self.chunk_path(batch) {
+            if batch >= GEMM_MIN_BATCH || self.chunk_path(batch) {
+                self.gemm_group(
+                    &[
+                        Projection::plain(m0, y0),
+                        Projection::plain(m1, y1),
+                        Projection::plain(m2, y2),
+                        Projection::plain(m3, y3),
+                    ],
+                    input,
+                    batch,
+                )?;
             } else {
                 self.gemv_grouped(m0, input, y0, batch)?;
                 self.gemv_grouped(m1, input, y1, batch)?;
@@ -3176,7 +3136,7 @@ impl DeviceSequence {
         let normed = self.normed.offset(first * width * 4);
         let mixed = self.mixed.offset(first * config.hidden_size * 4);
         let injection = self.injection.offset(first * config.hc_count * 4);
-        if batch >= GEMM_MIN_BATCH {
+        if batch >= GEMM_MIN_BATCH || self.chunk_path(batch) {
             let low = self.hyper_low.offset(first * config.hc_lowrank * 4);
             let raw = self.hyper_mix_raw.offset(first * width * 4);
             self.norm(
@@ -3191,15 +3151,27 @@ impl DeviceSequence {
             )?;
             let hc = config.hc_count as f32;
             self.prof_mark("hyper_norm")?;
-            self.gemm(&block.down, normed, low, batch, 1, hc)?;
-            self.prof_mark("hyper_low")?;
+            // The injection reads the same normed rows as the down projection: a few rows take it
+            // beside that launch ([Self::gemm_group]).
+            let mut projections = vec![Projection {
+                matrix: &block.down,
+                output: low,
+                epilogue: 1,
+                scale: hc,
+            }];
             if inject {
                 let weights = block.inject.as_ref().ok_or_else(|| {
                     BackendError::new("qwen4_device", "missing block_inject weight")
                 })?;
-                self.gemm(weights, normed, injection, batch, 2, hc)?;
-                self.prof_mark("hyper_inject")?;
+                projections.push(Projection {
+                    matrix: weights,
+                    output: injection,
+                    epilogue: 2,
+                    scale: hc,
+                });
             }
+            self.gemm_group(&projections, normed, batch)?;
+            self.prof_mark("hyper_low")?;
             self.gemm(&block.up, low, raw, batch, 0, 1.0)?;
             self.prof_mark("hyper_raw")?;
             self.launch(
@@ -3739,9 +3711,10 @@ impl DeviceSequence {
         debug_assert!((1..=self.backend.prefill.chunk).contains(&batch));
         debug_assert!(logit_rows <= self.backend.verify_rows && logit_rows <= batch);
         debug_assert!(snapshot_rows < self.backend.verify_rows && snapshot_rows < batch.max(1));
-        // A wide chunk takes the tensor cores; a forward that snapshots a row is a speculative
-        // verify, which has to compute as the decode steps it stands in for.
-        let chunk = self.chunk_path(batch) && snapshot_rows == 0;
+        // A wide chunk takes the tensor cores, and with the decode steps there every forward
+        // does. A forward that snapshots a row is a speculative verify, which computes as the
+        // decode steps it stands in for: on the chunk path exactly when they are.
+        let chunk = self.chunk_path(batch);
         // The model's weights and kernels out of a handle of their own, so the layer loop can take
         // the session mutably for a layer's PLE block without giving up the weights it is reading.
         let backend = Arc::clone(&self.backend);
@@ -3989,8 +3962,9 @@ impl DeviceSequence {
     }
 
     /// Run layer `index`'s recurrence over the first `rows` rows of its last verify, from the
-    /// state in `from`, leaving the state in `to`. It is the verify's own kernel on the verify's
-    /// own inputs, so the state is bit for bit the one those rows left behind.
+    /// state in `from`, leaving the state in `to`. It is the verify's own kernels on the verify's
+    /// own inputs - the chunk path's scan when the verify took it - so the state is bit for bit
+    /// the one those rows left behind.
     fn replay_recurrent(
         &self,
         index: usize,
@@ -4010,6 +3984,11 @@ impl DeviceSequence {
         let inputs = self.gdn_replay[index]
             .ok_or_else(|| BackendError::new("qwen4_device", "a GDN layer has no verify inputs"))?;
         let (conv, b, a) = self.replay_slices(inputs);
+        if self.chunk_path(rows)
+            && self.gdn_recurrence(*a_log, *dt_bias, [conv, b, a], (from, to), rows)?
+        {
+            return Ok(());
+        }
         self.launch(
             kernels.gdn_recur,
             (config.linear_num_value_heads as u32, 1, 1),
@@ -4320,7 +4299,7 @@ impl DeviceSequence {
                 alloc!(rows * config.num_experts_per_tok)?,
                 alloc!(2 * rows * config.num_experts_per_tok)?,
                 alloc!(rows * config.hc_count * hidden)?,
-                alloc!(GEMM_PARTIAL_FLOATS)?,
+                alloc!(GEMM_PARTIAL_REGION)?,
                 alloc!(rows * width)?,
                 alloc!(rows * hidden)?,
                 alloc!(rows * hidden)?,
@@ -4383,6 +4362,7 @@ impl DeviceSequence {
         }
         let s = buffers.scratch;
         zero_gpu(s[49], TILED_GEMV_BLOCKS)?;
+        zero_gpu(split_tickets(s[42]), GEMM_SPLIT_TICKETS)?;
         let mut linear_at = 0usize;
         let gdn_replay = buffers
             .gdn_conv
@@ -4402,6 +4382,8 @@ impl DeviceSequence {
             ple_staged,
             tokens_staged,
             position: 0,
+            consumed: Vec::new(),
+            prefill_cached: 0,
             score_stride,
             keys: buffers.keys,
             values: buffers.values,
@@ -4618,7 +4600,7 @@ impl DeviceSequence {
         self.expert_perm = p[39];
         self.expert_run = p[40];
         self.hyper_mix_raw = p[41];
-        self.gemm_partials = p[42];
+        self.gemm_partials = p[PARTIALS_SLOT];
         self.mtp_rows = p[43];
         self.mtp_folded = p[44];
         self.mtp_embed = p[45];
@@ -4686,7 +4668,7 @@ impl DeviceSequence {
             topk,
             2 * topk,
             config.hc_count * hidden,
-            GEMM_PARTIAL_FLOATS,
+            GEMM_PARTIAL_REGION,
             width,
             hidden,
             hidden,
@@ -4846,13 +4828,7 @@ impl ModelBackend for Qwen4ExpDeviceBackend {
         // The text arm renders the released tool catalogue, the `<think>` continuation and the
         // reasoning-effort instruction. The vision tower and MTP are planned but not loaded, so
         // only those text channels are claimed.
-        Capabilities {
-            tools: true,
-            thinking: true,
-            reasoning_effort: true,
-            vision: false,
-            constrained: false,
-        }
+        Capabilities::ALL
     }
 
     fn open_session(&self) -> Result<Box<dyn ModelSession>, BackendError> {
@@ -4871,11 +4847,28 @@ impl ModelSession for DeviceSequence {
         self.speculation
     }
 
+    /// The tokens this sequence has forwarded, while its caches end exactly where they end.
+    ///
+    /// A verified chain the adapter has not handed back is already in the caches, so the state is
+    /// ahead of the tokens the caller knows: that sequence reports nothing and the next request
+    /// opens a fresh one. The same holds for a position the tokens do not explain.
+    fn reusable_prefix(&self) -> Option<&[u32]> {
+        (self.spec_queue.is_empty() && self.position == self.consumed.len())
+            .then_some(self.consumed.as_slice())
+    }
+
+    fn cached_tokens(&self) -> usize {
+        self.prefill_cached
+    }
+
     fn set_sampling(&mut self, sampling: Sampling) {
         // The penalties, temperature, top-k and top-p run on the host over the logits row this
         // step already copied back, so non-greedy requests are served rather than approximated.
         self.sampling = sampling;
         self.sampler.reset();
+        // The adapter calls this once per request, and a kept sequence carries the last one's
+        // counts: a request reports its own speculation, not the session's lifetime.
+        self.speculation = Speculation::default();
     }
 
     fn prefill(&mut self, tokens: &[u32]) -> Result<StepOutput, BackendError> {
@@ -4889,7 +4882,33 @@ impl ModelSession for DeviceSequence {
             .cuda
             .make_current()
             .map_err(|error| BackendError::new("qwen4_device", error))?;
+        // A sequence the serving adapter kept may already hold a prefix of this prompt, in which
+        // case only the tokens past it are forwarded. Its sampler history is the whole prompt
+        // either way: the penalties count every token the request reads.
+        let reused = self
+            .consumed
+            .iter()
+            .zip(tokens)
+            .take_while(|(held, given)| held == given)
+            .count();
+        if reused != self.consumed.len() || reused >= tokens.len() {
+            return Err(BackendError::new(
+                "qwen4_device",
+                format!(
+                    "a prefill must extend the {} token(s) this sequence holds by at least one; \
+                     this one does not",
+                    self.consumed.len()
+                ),
+            ));
+        }
+        self.prefill_cached = reused;
         self.sampler.record_prompt(tokens);
+        self.consumed.extend_from_slice(&tokens[reused..]);
+        // A proposal drafted past the previous end anchors on a token the new suffix replaces; it
+        // is re-drafted from the new end below, like a fresh prompt's.
+        self.spec_drafts.clear();
+        self.spec_confidence.clear();
+        let tokens = &tokens[reused..];
         // Each chunk reads its own PLE rows in one pass (ple_step). A whole-prompt pass here would
         // read them all twice: past 1,024 tokens the prompt names more rows than the table's cache
         // keeps, so the chunks would find most of them evicted again.
@@ -4949,6 +4968,7 @@ impl ModelSession for DeviceSequence {
             .make_current()
             .map_err(|error| BackendError::new("qwen4_device", error))?;
         self.sampler.record(token);
+        self.consumed.push(token);
         // A verified chain already fed the model this token, and its logits here are the ones the
         // last step read back; only the choice of the following token is left to make.
         if let Some(front) = self.spec_queue.first() {
@@ -5002,7 +5022,7 @@ impl ModelSession for DeviceSequence {
 /// # Errors
 /// A build without the cubin, a driver failure, or a read-back that disagrees with the host.
 pub fn device_self_test() -> Result<(), BackendError> {
-    if QWEN4_CUBIN.is_empty() {
+    if embedded_cubin().is_empty() {
         return Err(BackendError::new(
             "qwen4_device",
             "this build has no Qwen4-Exp cubin; rebuild with nvcc to run the device self-test",

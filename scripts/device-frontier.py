@@ -19,12 +19,12 @@ WHAT IT READS
     <row-dir>/tp4-layer-device-r{0,1,2,3}.json           (flat collection)
     <row-dir>/rank{0,1,2,3}/tp4-layer-device-r{0,1,2,3}.json  (collected four-rank layout)
 One document per rank, written by write_layer_device_frontier in
-crates/sparkflash-cli/src/tp4_forward.rs (win/layer-device @ 5d5a5ffd). The writer emits it on
+crates/sparkflash-deepseek-forward/src/tp4_forward.rs (win/layer-device @ 5d5a5ffd). The writer emits it on
 both device-layer paths: the refused path (status "refused", with a "message" key) and the
 completed path (status "completed", without "message").
 
 THE FRONTIER, AND WHY PARSING IT IS THE POINT
-    StageRuns::summary() in crates/sparkflash-cli/src/layer_device.rs is free text:
+    StageRuns::summary() in crates/sparkflash-deepseek-forward/src/layer_device.rs is free text:
       "device-only through A -> B -> C (3 stage(s)); stopped at <stage>: <message>"
       "no stage ran; stopped at <stage>: <message>"                      (degenerate)
       "device-only through A -> ... -> ffn_epilogue (20 stage(s))"       (completed)
@@ -98,10 +98,10 @@ OPEN-TIME REFUSAL ROWS (exit 3) - the arm refused inside DeviceLayer::open
     correct cheap outcome, not a malformed row and not a missing-evidence row: this tool parses the
     refusal out of the per-rank chain log (the only place it is written), prints it verbatim, names
     the stage that was being opened (mhc_entry for layer 0), reports what the row DOES have
-    (bind/loop/token JSON, run.meta), and exits 3 with verdict OPEN-REFUSAL. The rule is recorded in
-    docs/RULES.md: such a row is never a frontier stage, never a ms/step, and no published
-    number changes. Exit 2 stays reserved for a row whose documents are missing with no named
-    open-time refusal to explain the absence.
+    (bind/loop/token JSON, run.meta), and exits 3 with verdict OPEN-REFUSAL. The rule: such a row
+    is never a frontier stage, never a ms/step, and no published number changes. Exit 2 stays
+    reserved for a row whose documents are missing with no named open-time refusal to explain the
+    absence.
 
 EXIT CODES (the rule that matters: 2 is a STOP, never a retry, never a pass)
     0  coherent: a real frontier probe (default), or a gate-eligible completed layer
