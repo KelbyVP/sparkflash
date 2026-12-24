@@ -961,12 +961,14 @@ pub fn dequantized_activation_fp8_tiles(
 /// # Errors
 ///
 /// [QuantError::BlockSize] when the element count is not a whole number of blocks.
+/// [QuantError::NonFinite] when any value is NaN, matching the FP8 activation quantisers.
 pub fn quantize_activation_fp4(values: &[f32]) -> Result<QuantisedFp4, QuantError> {
     if !values.len().is_multiple_of(SCALE_BLOCK) {
         return Err(QuantError::BlockSize {
             elements: values.len(),
         });
     }
+    refuse_nan(values)?;
     let mut packed = vec![0u8; values.len().div_ceil(2)];
     let mut scales = Vec::with_capacity(values.len() / SCALE_BLOCK);
     for (block_index, block) in values.as_chunks::<SCALE_BLOCK>().0.iter().enumerate() {
@@ -1356,6 +1358,51 @@ mod tests {
                 "unexpected refusal: {error}"
             ),
         }
+    }
+
+    /// Non-finite reference helpers: `e8m0_encode_ceil` saturates +Inf to code 254 (2^127) and
+    /// returns the reserved NaN scale only for a NaN input, while `f4e2m1_encode` maps NaN to its
+    /// positive maximum code 0x7 and keeps the sign for infinities.
+    #[test]
+    fn non_finite_reference_helpers_match_the_cuda_helpers() {
+        assert_eq!(e8m0_encode_ceil(f32::INFINITY), 254);
+        assert_eq!(e8m0_encode_ceil(f32::NEG_INFINITY), 0);
+        assert_eq!(e8m0_encode_ceil(f32::NAN), 255);
+        assert_eq!(e8m0_encode_ceil(f32::from_bits(0xffc0_1234)), 255);
+        assert_eq!(e8m0_encode_ceil(0.0), 0);
+        assert_eq!(e8m0_encode_ceil(-1.0), 0);
+        assert_eq!(e8m0_encode_ceil(f32::MAX), 254);
+        assert_eq!(e8m0_encode_ceil(f32::from_bits(0x0020_0000)), 0);
+        assert_eq!(e8m0_encode_ceil(f32::from_bits(0x0040_0000)), 0);
+        assert_eq!(e8m0_encode_ceil(f32::from_bits(0x0060_0000)), 1);
+        assert_eq!(e8m0_encode_ceil(f32::from_bits(0x007F_FFFF)), 1);
+        assert_eq!(f4e2m1_encode(f32::NAN), 0x7);
+        assert_eq!(f4e2m1_encode(f32::from_bits(0xffc0_1234)), 0x7);
+        assert_eq!(f4e2m1_encode(f32::INFINITY), 0x7);
+        assert_eq!(f4e2m1_encode(f32::NEG_INFINITY), 0xF);
+    }
+
+    #[test]
+    fn fp4_nan_activation_is_refused_and_infinity_saturates() {
+        let mut nan = [1.0f32; SCALE_BLOCK];
+        nan[0] = f32::NAN;
+        assert!(matches!(
+            quantize_activation_fp4(&nan),
+            Err(QuantError::NonFinite)
+        ));
+        let mut negative_nan = [1.0f32; SCALE_BLOCK];
+        negative_nan[7] = f32::from_bits(0xffc0_1234);
+        assert!(matches!(
+            quantize_activation_fp4(&negative_nan),
+            Err(QuantError::NonFinite)
+        ));
+
+        let mut infinite = [0.0f32; SCALE_BLOCK];
+        infinite[0] = f32::INFINITY;
+        let quantised = quantize_activation_fp4(&infinite).expect("infinity quantises");
+        assert_eq!(quantised.scales(), &[254]);
+        assert_eq!(quantised.packed()[0] & 0x0F, 0x7);
+        assert_eq!(quantised.packed()[1] & 0x0F, 0x0);
     }
 
     /// A dynamic tile scale is `amax / 448`. An infinite amax is not a finite scale, and the

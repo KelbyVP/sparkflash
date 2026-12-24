@@ -687,14 +687,25 @@ extern "C" __global__ void __launch_bounds__(128) opt_rows_group_pool(
                      dest + (uint64_t)blockIdx.y * head_dim, ratio, head_dim, element);
 }
 
-// fp4_round_trip_bf16_to_f32's E8M0 ceiling scale code.
+// fp4_round_trip_bf16_to_f32's E8M0 ceiling scale code (quant.rs e8m0_encode_ceil): NaN returns
+// the reserved code 255, non-positive values return 0, +Inf saturates to 254 and subnormals are
+// ceiled from their highest set mantissa bit.
 __device__ __forceinline__ uint8_t opt_e8m0_encode_ceil(float value) {
+    if (isnan(value)) return 255u;
     if (!(value > 0.0f)) return 0u;
     const uint32_t bits = spark_float_bits(value);
-    const uint32_t field = (bits >> 23) & 0xFFu;
-    if (field == 0xFFu) return 255u;
+    const int32_t field = static_cast<int32_t>((bits >> 23) & 0xFFu);
     const uint32_t mantissa = bits & 0x007FFFFFu;
-    int32_t exponent = static_cast<int32_t>(field) - 127 + (mantissa != 0u ? 1 : 0);
+    int32_t exponent;
+    if (field == 0) {
+        int32_t highest = 0;
+        for (uint32_t remaining = mantissa >> 1u; remaining != 0u; remaining >>= 1u) {
+            ++highest;
+        }
+        exponent = -149 + highest + ((mantissa & (mantissa - 1u)) != 0u ? 1 : 0);
+    } else {
+        exponent = field - 127 + (mantissa != 0u ? 1 : 0);
+    }
     int32_t code = exponent + 127;
     if (code < 0) code = 0;
     if (code > 254) code = 254;
@@ -727,7 +738,9 @@ extern "C" __global__ void opt_rows_group_keys(
     const float scale = spark_ue8m0_decode(code);
     for (uint32_t i = 0u; i < 32u; ++i) {
         const float v = __bfloat162float(s[i]);
-        const float scaled = fminf(fmaxf(__fdiv_rn(v, scale), -6.0f), 6.0f);
+        const float quotient = __fdiv_rn(v, scale);
+        const float scaled =
+            isnan(quotient) ? quotient : fminf(fmaxf(quotient, -6.0f), 6.0f);
         const uint8_t nibble = spark_fp4_e2m1_encode_fallback(scaled);
         d[i] = __fmul_rn(spark_fp4_e2m1_decode(nibble), scale);
     }
@@ -763,8 +776,8 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_group_append(
         const float scale = s_scale[at / REF_SCALE_GROUP];
         const float a = values[at] / scale;
         const float b = values[at + 1u] / scale;
-        const unsigned code_a = ref_e2m1_encode(fminf(fmaxf(a, -REF_E2M1_MAX), REF_E2M1_MAX));
-        const unsigned code_b = ref_e2m1_encode(fminf(fmaxf(b, -REF_E2M1_MAX), REF_E2M1_MAX));
+        const unsigned code_a = ref_e2m1_encode_clamped(a);
+        const unsigned code_b = ref_e2m1_encode_clamped(b);
         codes[store_row * REF_CODE_BYTES + tid] =
             (unsigned char)((code_a & 0xFu) | ((code_b & 0xFu) << 4));
     }

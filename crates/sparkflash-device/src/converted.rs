@@ -648,8 +648,93 @@ pub fn inspect_converted_rank(
     path: &Path,
 ) -> Result<(ConvertedPreamble, ConvertedRankHeader), String> {
     let (mut preamble, header): (_, ConvertedRankHeader) = read_index(path)?;
+    validate_converted_header(path, &preamble, &header)?;
     preamble.file_digest = header.file_digest;
     Ok((preamble, header))
+}
+
+/// Verifies that the JSON header agrees with the 64-byte preamble and that every tensor and group
+/// offset lies inside the allocated (and padded) arena.
+fn validate_converted_header(
+    path: &Path,
+    preamble: &ConvertedPreamble,
+    header: &ConvertedRankHeader,
+) -> Result<(), String> {
+    let display = path.display();
+    if header.version != preamble.version {
+        return Err(format!(
+            "{display}: converted header version {} disagrees with preamble version {}",
+            header.version, preamble.version
+        ));
+    }
+    if header.rank != preamble.rank {
+        return Err(format!(
+            "{display}: converted header rank {} disagrees with preamble rank {}",
+            header.rank, preamble.rank
+        ));
+    }
+    if header.world != preamble.world {
+        return Err(format!(
+            "{display}: converted header world {} disagrees with preamble world {}",
+            header.world, preamble.world
+        ));
+    }
+    if header.data_offset != preamble.data_offset {
+        return Err(format!(
+            "{display}: converted header data_offset {} disagrees with preamble data_offset {}",
+            header.data_offset, preamble.data_offset
+        ));
+    }
+    if header.padded_data_bytes != preamble.padded_data_bytes {
+        return Err(format!(
+            "{display}: converted header padded_data_bytes {} disagrees with preamble padded_data_bytes {}",
+            header.padded_data_bytes, preamble.padded_data_bytes
+        ));
+    }
+    if header.allocated_bytes > preamble.data_bytes {
+        return Err(format!(
+            "{display}: converted header allocated_bytes {} exceeds preamble data_bytes {}",
+            header.allocated_bytes, preamble.data_bytes
+        ));
+    }
+    let allocated_len = usize::try_from(header.allocated_bytes)
+        .map_err(|_| format!("{display}: allocated_bytes does not fit usize"))?;
+    let padded_len = usize::try_from(header.padded_data_bytes)
+        .map_err(|_| format!("{display}: padded_data_bytes does not fit usize"))?;
+    if allocated_len > padded_len {
+        return Err(format!(
+            "{display}: converted header allocated_bytes {allocated_len} exceeds padded_data_bytes {padded_len}"
+        ));
+    }
+    for entry in &header.tensors {
+        let end = entry.slab_offset.checked_add(entry.bytes).ok_or_else(|| {
+            format!(
+                "{display}: tensor {} slab range overflow ({} + {})",
+                entry.name, entry.slab_offset, entry.bytes
+            )
+        })?;
+        if end > allocated_len {
+            return Err(format!(
+                "{display}: tensor {} slab range {}..{} exceeds allocated_bytes {allocated_len}",
+                entry.name, entry.slab_offset, end
+            ));
+        }
+    }
+    for group in &header.groups {
+        let end = group.slab_offset.checked_add(group.bytes).ok_or_else(|| {
+            format!(
+                "{display}: group {:?} slab range overflow ({} + {})",
+                group.group, group.slab_offset, group.bytes
+            )
+        })?;
+        if end > allocated_len {
+            return Err(format!(
+                "{display}: group {:?} slab range {}..{} exceeds allocated_bytes {allocated_len}",
+                group.group, group.slab_offset, end
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Re-reads and verifies every tensor's FNV-1a digest and the overall `file_digest` of a
@@ -911,6 +996,123 @@ mod tests {
             PROGRESS_DONE.load(std::sync::atomic::Ordering::Relaxed),
             manifest.ranks[0].payload_bytes
         );
+    }
+
+    fn tamper_rank_index(path: &Path, mutate: impl FnOnce(&mut serde_json::Value)) {
+        let mut bytes = fs::read(path).expect("read rank file");
+        let mut preamble_buf = [0u8; PREAMBLE_BYTES];
+        preamble_buf.copy_from_slice(&bytes[..PREAMBLE_BYTES]);
+        let mut preamble = ConvertedPreamble::decode(&preamble_buf, path).expect("decode preamble");
+        let index_start = PREAMBLE_BYTES;
+        let index_end = index_start + preamble.index_len as usize;
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&bytes[index_start..index_end]).expect("parse index");
+        mutate(&mut value);
+        let new_index = serde_json::to_vec(&value).expect("serialise index");
+        assert!(
+            PREAMBLE_BYTES + new_index.len() <= preamble.data_offset as usize,
+            "tampered index must fit before data_offset"
+        );
+        preamble.index_len = new_index.len() as u64;
+        preamble.header_hash = sparkflash_weights::rank_file::fnv1a(&new_index);
+        bytes[..PREAMBLE_BYTES].copy_from_slice(&preamble.encode());
+        bytes[PREAMBLE_BYTES..preamble.data_offset as usize].fill(0);
+        bytes[index_start..index_start + new_index.len()].copy_from_slice(&new_index);
+        fs::write(path, bytes).expect("write tampered rank file");
+    }
+
+    #[test]
+    fn tampered_converted_header_is_rejected_before_loading() {
+        let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        write_synthetic_checkpoint(ckpt_dir.path());
+        let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+        options.ranks = vec![0];
+        convert_checkpoint(&options).expect("convert_checkpoint");
+        let baseline = out_dir.path().join("rank-0-of-4.bin");
+        let (preamble, header) = inspect_converted_rank(&baseline).expect("baseline inspect");
+
+        let cases: Vec<(&str, Box<dyn FnOnce(&mut serde_json::Value)>)> = vec![
+            (
+                "version",
+                Box::new(|value| value["version"] = serde_json::json!(2)),
+            ),
+            (
+                "rank",
+                Box::new(|value| value["rank"] = serde_json::json!(999)),
+            ),
+            (
+                "world",
+                Box::new(|value| value["world"] = serde_json::json!(999)),
+            ),
+            (
+                "data_offset",
+                Box::new(move |value| {
+                    value["data_offset"] = serde_json::json!(preamble.data_offset + 4096);
+                }),
+            ),
+            (
+                "padded_data_bytes",
+                Box::new(move |value| {
+                    value["padded_data_bytes"] =
+                        serde_json::json!(preamble.padded_data_bytes + 4096);
+                }),
+            ),
+            (
+                "allocated_bytes",
+                Box::new(move |value| {
+                    value["allocated_bytes"] = serde_json::json!(preamble.data_bytes + 1);
+                }),
+            ),
+            (
+                "slab range",
+                Box::new(|value| {
+                    value["tensors"][0]["slab_offset"] = serde_json::json!(1u64 << 40);
+                }),
+            ),
+            (
+                "slab range overflow",
+                Box::new(|value| {
+                    value["tensors"][0]["slab_offset"] = serde_json::json!(usize::MAX);
+                }),
+            ),
+        ];
+        for (index, (expected, mutate)) in cases.into_iter().enumerate() {
+            let tampered = out_dir.path().join(format!("tampered-{index}.bin"));
+            fs::copy(&baseline, &tampered).expect("copy rank file");
+            tamper_rank_index(&tampered, mutate);
+            let error = inspect_converted_rank(&tampered).expect_err(expected);
+            assert!(
+                error.contains(expected),
+                "expected error mentioning {expected:?}, got {error:?}"
+            );
+        }
+
+        // Valid tamper: change a tensor slab offset to the exact allocated end minus bytes
+        // (still in bounds); inspect must still accept it.
+        let valid = out_dir.path().join("reordered.bin");
+        fs::copy(&baseline, &valid).expect("copy rank file");
+        let allocated_len = header.allocated_bytes as usize;
+        let first = header.tensors[0].clone();
+        let expected_end = allocated_len;
+        let new_offset = expected_end - first.bytes;
+        tamper_rank_index(&valid, |value| {
+            value["tensors"][0]["slab_offset"] = serde_json::json!(new_offset);
+        });
+        inspect_converted_rank(&valid).expect("in-bounds header must inspect");
+
+        // The load path also rejects an out-of-bounds tensor offset before touching the arena.
+        let bad = out_dir.path().join("bad-load.bin");
+        fs::copy(&baseline, &bad).expect("copy rank file");
+        tamper_rank_index(&bad, |value| {
+            value["tensors"][0]["slab_offset"] = serde_json::json!(1u64 << 40);
+        });
+        let mut allocator = TestAllocator::new();
+        let error =
+            load_converted_rank_arena(&mut allocator, &bad, 0, 4, ConvertedLoadOptions::default())
+                .expect_err("out-of-bounds header must not load");
+        assert!(error.contains("slab range"), "unexpected error: {error}");
+        assert!(allocator.uploaded.is_empty());
     }
 
     #[test]

@@ -186,15 +186,22 @@ impl LoopAbortDetector {
     fn push_lines(&mut self, piece: &str) -> Option<LoopAbort> {
         let mut rest = piece;
         while !rest.is_empty() {
-            let (segment, tail) = match rest.find('\n') {
-                Some(index) => (&rest[..=index], &rest[index + 1..]),
-                None => (rest, ""),
-            };
-            self.append_line_segment(segment);
-            if let Some(abort) = self.finish_line() {
-                return Some(abort);
+            match rest.find('\n') {
+                Some(index) => {
+                    let (segment, tail) = (&rest[..=index], &rest[index + 1..]);
+                    self.append_line_segment(segment);
+                    if let Some(abort) = self.finish_line() {
+                        return Some(abort);
+                    }
+                    rest = tail;
+                }
+                None => {
+                    // No terminator yet: keep the partial line buffered until a later piece
+                    // completes it with a newline.
+                    self.append_line_segment(rest);
+                    break;
+                }
             }
-            rest = tail;
         }
         None
     }
@@ -415,6 +422,51 @@ mod tests {
                 repeats: 4
             })
         );
+    }
+
+    #[test]
+    fn un_newlined_repeated_pieces_do_not_false_abort() {
+        let mut det = LoopAbortDetector::new(LoopAbortConfig::default());
+        let piece = "0123456789abcdef"; // 16 bytes, no newline
+        for _ in 0..3 {
+            assert_eq!(det.push(piece), None);
+        }
+        assert_eq!(det.push(piece), None);
+        assert!(!det.aborted());
+        assert_eq!(det.line_buf.len(), piece.len() * 4);
+    }
+
+    #[test]
+    fn repeated_newline_terminated_lines_split_across_pieces_fire() {
+        let mut det = LoopAbortDetector::new(LoopAbortConfig::default());
+        let line = "0123456789abcdef0123456789abcdef\n";
+        let mut fired = None;
+        for _ in 0..4 {
+            fired = fired.or_else(|| det.push("0123456789abcdef"));
+            fired = fired.or_else(|| det.push("0123456789abcdef\n"));
+        }
+        assert_eq!(
+            fired,
+            Some(LoopAbort::RepeatedLine {
+                line: line.to_owned(),
+                repeats: 4
+            })
+        );
+        assert!(det.aborted());
+    }
+
+    #[test]
+    fn un_newlined_megabyte_stream_keeps_line_buffer_bounded() {
+        let mut det = LoopAbortDetector::new(LoopAbortConfig {
+            ngram: 0,
+            ..LoopAbortConfig::default()
+        });
+        let piece = "x".repeat(1024);
+        for _ in 0..2048 {
+            assert_eq!(det.push(&piece), None);
+            assert!(det.line_buf.len() <= LINE_BUFFER_CAP);
+        }
+        assert!(!det.aborted());
     }
 
     #[test]

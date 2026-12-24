@@ -74,7 +74,7 @@ __device__ __forceinline__ float ref_e4m3_decode(unsigned code) {
 }
 
 __device__ __forceinline__ unsigned ref_e2m1_encode(float value) {
-    if (value != value) {
+    if (isnan(value)) {
         return 0u;
     }
     const unsigned sign = (__float_as_uint(value) >> 31) != 0u ? 0x8u : 0u;
@@ -95,9 +95,18 @@ __device__ __forceinline__ unsigned ref_e2m1_encode(float value) {
     return sign | best;
 }
 
+// The Rust twin clamps the quotient with f32::clamp, which keeps NaN, and then encodes NaN as
+// code 0. CUDA's fminf/fmaxf would collapse NaN to the lower bound, so preserve it explicitly.
+__device__ __forceinline__ unsigned ref_e2m1_encode_clamped(float value) {
+    if (isnan(value)) {
+        return ref_e2m1_encode(value);
+    }
+    return ref_e2m1_encode(fminf(fmaxf(value, -REF_E2M1_MAX), REF_E2M1_MAX));
+}
+
 __device__ __forceinline__ unsigned ref_e4m3_encode(float value) {
     const unsigned max_code = 0x7Eu;
-    if (value != value) {
+    if (isnan(value)) {
         return 0x7Fu;
     }
     const unsigned sign = (__float_as_uint(value) >> 31) != 0u ? 0x80u : 0u;
@@ -166,10 +175,8 @@ extern "C" __global__ void compressed_append_sm121(
         const float scale = s_scale[first / REF_SCALE_GROUP];
         const float a = values[first] / scale;
         const float b = values[first + 1u] / scale;
-        const unsigned code_a =
-            ref_e2m1_encode(fminf(fmaxf(a, -REF_E2M1_MAX), REF_E2M1_MAX));
-        const unsigned code_b =
-            ref_e2m1_encode(fminf(fmaxf(b, -REF_E2M1_MAX), REF_E2M1_MAX));
+        const unsigned code_a = ref_e2m1_encode_clamped(a);
+        const unsigned code_b = ref_e2m1_encode_clamped(b);
         codes[store_row * REF_CODE_BYTES + tid] =
             (unsigned char)((code_a & 0xFu) | ((code_b & 0xFu) << 4));
     }

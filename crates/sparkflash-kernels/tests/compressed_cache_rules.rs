@@ -107,6 +107,27 @@ fn the_encoders_are_the_pinned_kv_encoders() {
 }
 
 #[test]
+fn non_finite_rows_follow_the_encoder_rules() {
+    assert_eq!(cache::e2m1_encode(f32::NAN), 0);
+    assert_eq!(cache::e2m1_encode(f32::from_bits(0xffc0_1234)), 0);
+    assert_eq!(cache::e2m1_encode(f32::INFINITY), 0x7);
+    assert_eq!(cache::e2m1_encode(f32::NEG_INFINITY), 0xF);
+    assert_eq!(cache::e4m3_encode(f32::NAN), 0x7F);
+
+    let mut row = [0.0f32; cache::DIM];
+    row[16] = f32::NAN;
+    let entry = cache::quantise_row(&row).expect("row");
+    assert_eq!(entry.codes[8] & 0x0F, 0);
+    assert_ne!(entry.scales[1], 0x7F);
+
+    let mut infinite = [0.0f32; cache::DIM];
+    infinite[16] = f32::INFINITY;
+    let entry = cache::quantise_row(&infinite).expect("row");
+    assert_eq!(entry.codes[8] & 0x0F, 0x7);
+    assert_eq!(entry.scales[1], 0x7E);
+}
+
+#[test]
 fn the_append_writes_expanded_rows_and_moves_the_cursor() {
     let plan = cache::Plan::new(4).expect("ratio 4");
     assert_eq!(plan.capacity_rows(), cache::EXPANDED_ROWS / 4);
