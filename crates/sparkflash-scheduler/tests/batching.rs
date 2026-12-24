@@ -574,6 +574,139 @@ fn a_cancelled_swapped_request_drops_its_kv_handle() {
     assert_eq!(batcher.snapshot().kv.sequences, 1);
 }
 
+#[test]
+fn a_decoding_request_growing_by_one_block_never_preempts_itself() {
+    let mut config = small();
+    config.max_num_seqs = 2;
+    config.kv_pages = 4;
+    config.kv_tails = 2;
+    config.prefill_chunk_tokens = 4096;
+    config.max_num_batched_tokens = 8192;
+    let mut batcher = ContinuousBatcher::new(config).expect("batcher");
+    let first = batcher.submit(prompt(60, 0), 5).expect("submit A");
+    let second = batcher.submit(prompt(190, 1000), 5).expect("submit B");
+
+    // Step 1 admits both and prefills them; each prompt leaves its last block partial.
+    let step = batcher.plan_step().expect("plan admission");
+    assert!(step.preempted.is_empty(), "admission fits the 4-page pool");
+    let produced = produced_for(&step);
+    batcher
+        .accept_step(&step, &produced)
+        .expect("accept prefill");
+
+    // Step 2 decodes both; neither crosses a 64-token page boundary yet.
+    let step = batcher.plan_step().expect("plan first decode");
+    assert!(step.preempted.is_empty());
+    let produced = produced_for(&step);
+    batcher
+        .accept_step(&step, &produced)
+        .expect("accept first decode");
+
+    // Step 3 rotates to B first; B's history is now 192 tokens, a block boundary needing a new
+    // page while the pool is full. The only other unplanned victim is A, so A must be preempted
+    // and B must keep running. Preempting B itself would schedule a Decode op for a swapped
+    // handle with no pages.
+    let step = batcher.plan_step().expect("plan boundary decode");
+    assert_eq!(
+        step.preempted,
+        vec![first],
+        "B's growth preempts A, not the sequence that is growing"
+    );
+    assert!(
+        !step.preempted.contains(&second),
+        "a growing sequence must not preempt itself"
+    );
+    assert_eq!(
+        batcher.request(first).expect("known").phase,
+        RequestPhase::Swapped
+    );
+    assert_eq!(
+        batcher.request(second).expect("known").phase,
+        RequestPhase::Decode
+    );
+    assert!(
+        step.ops
+            .iter()
+            .any(|op| matches!(op, ScheduledOp::Decode { seq, .. } if *seq == second))
+    );
+    assert!(
+        !step
+            .ops
+            .iter()
+            .any(|op| matches!(op, ScheduledOp::Decode { seq, .. } if *seq == first)),
+        "the preempted sequence has no forward op in the same step"
+    );
+    let produced = produced_for(&step);
+    batcher
+        .accept_step(&step, &produced)
+        .expect("accept growth");
+    batcher.check_invariants().expect("invariants after growth");
+    run(&mut batcher, 200);
+    assert_eq!(batcher.stats().finished, 2);
+}
+
+#[test]
+fn a_swapped_request_is_not_starved_by_a_new_arrival_in_the_same_step() {
+    let mut config = small();
+    config.max_num_seqs = 2;
+    config.kv_pages = 4;
+    config.kv_tails = 2;
+    config.prefill_chunk_tokens = 4096;
+    config.max_num_batched_tokens = 8192;
+    let mut batcher = ContinuousBatcher::new(config).expect("batcher");
+    let first = batcher.submit(prompt(60, 0), 5).expect("submit A");
+    let second = batcher.submit(prompt(190, 1000), 5).expect("submit B");
+
+    let step = batcher.plan_step().expect("plan admission");
+    let produced = produced_for(&step);
+    batcher
+        .accept_step(&step, &produced)
+        .expect("accept admission");
+    let step = batcher.plan_step().expect("plan first decode");
+    let produced = produced_for(&step);
+    batcher
+        .accept_step(&step, &produced)
+        .expect("accept first decode");
+
+    // A new arrival waits until after the preemption step. The boundary decode preempts `first`
+    // and leaves one free slot/pages/tail slot; the new arrival must not be admitted ahead of the
+    // swapped request and consume the resources it needs to swap back in.
+    let arrival = batcher.submit(prompt(1, 7000), 2).expect("submit arrival");
+    let step = batcher.plan_step().expect("plan boundary decode");
+    assert_eq!(step.preempted, vec![first]);
+    assert!(
+        !step.admitted.contains(&arrival),
+        "a swapped request takes priority over new arrivals"
+    );
+    assert_eq!(
+        batcher.request(arrival).expect("known").phase,
+        RequestPhase::Waiting
+    );
+    let produced = produced_for(&step);
+    batcher
+        .accept_step(&step, &produced)
+        .expect("accept growth");
+    batcher
+        .check_invariants()
+        .expect("invariants after preemption");
+
+    let steps = run(&mut batcher, 300);
+    let swapped_in_step = steps
+        .iter()
+        .position(|step| step.swapped_in.contains(&first))
+        .expect("the preempted request swapped back in");
+    let admitted_step = steps
+        .iter()
+        .position(|step| step.admitted.contains(&arrival))
+        .expect("the new arrival was admitted after the swapped request resumed");
+    assert!(
+        swapped_in_step <= admitted_step,
+        "the swapped request must resume before the new arrival is admitted"
+    );
+    assert_eq!(batcher.stats().finished, 3);
+    let _ = second;
+}
+
 /// The tokens a step's producing ops would emit, in op order.
 fn produced_for(step: &BatchStep) -> Vec<(RequestId, u32)> {
     step.ops

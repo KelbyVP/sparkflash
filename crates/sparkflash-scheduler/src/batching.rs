@@ -1132,7 +1132,14 @@ impl ContinuousBatcher {
                 self.swapped.pop_front();
                 continue;
             }
-            let need = pages_for(history.len());
+            // A swapped request needs a running slot, one free tail slot (its own was returned
+            // when it was preempted) and pages for its reattached history. If any is unavailable,
+            // leave it safely queued; otherwise append would fail TailCapacity or push running
+            // past max_num_seqs.
+            if self.running.len() >= self.config.max_num_seqs || self.kv.stats().tails_free == 0 {
+                break;
+            }
+            let need = pages_for(history.len()) + step_growth_pages(step);
             if (self.kv.stats().pages_free as usize) < need {
                 break;
             }
@@ -1189,7 +1196,9 @@ impl ContinuousBatcher {
                 .lookup(id)
                 .expect("running request is known")
                 .history_len();
-            if position.is_multiple_of(KV_PAGE_TOKENS) && !self.ensure_free_pages(step, 1)? {
+            if position.is_multiple_of(KV_PAGE_TOKENS)
+                && !self.ensure_free_pages(step, 1, Some(id))?
+            {
                 continue;
             }
             step.ops.push(ScheduledOp::Decode { seq: id, position });
@@ -1205,6 +1214,12 @@ impl ContinuousBatcher {
 
     /// Admission: FIFO from the waiting queue while a slot and pages are available.
     fn admission_pass(&mut self, step: &mut BatchStep) -> Result<(), SchedulerError> {
+        // A swapped request has priority over new arrivals: admitting new work while the swap
+        // queue is non-empty would consume pages, slots and tail slots the swapped request needs
+        // to resume, letting a stream of arrivals starve it indefinitely.
+        if !self.swapped.is_empty() {
+            return Ok(());
+        }
         while self.running.len() < self.config.max_num_seqs {
             let Some(&id) = self.waiting.front() else {
                 break;
@@ -1215,8 +1230,12 @@ impl ContinuousBatcher {
                 .prompt
                 .clone();
             let need = pages_for(prompt.len());
+            if self.kv.stats().tails_free == 0 {
+                break;
+            }
+            let need = need + step_growth_pages(step);
             if (self.kv.stats().pages_free as usize) < need {
-                if !self.preempt_one(step)? {
+                if !self.preempt_one(step, None)? {
                     break;
                 }
                 continue;
@@ -1286,7 +1305,7 @@ impl ContinuousBatcher {
             let emits_token = range.end == target;
             if emits_token
                 && target.is_multiple_of(KV_PAGE_TOKENS)
-                && !self.ensure_free_pages(step, 1)?
+                && !self.ensure_free_pages(step, 1, Some(id))?
             {
                 continue;
             }
@@ -1307,16 +1326,20 @@ impl ContinuousBatcher {
 
     /// Makes sure needed pages are free, preempting victims when they are not.
     ///
-    /// A victim is never a request that already has an operation in this step, so a planned
-    /// forward is never invalidated by a later preemption in the same step. Returns whether the
-    /// pages are available afterwards.
+    /// A victim is never `protected` (the request currently being scheduled), never a request
+    /// that already has an operation in this step, and never one preempted this step, so a
+    /// planned forward is never invalidated and a sequence cannot preempt itself while growing.
+    /// Pages that earlier ops in this step will allocate on accept are reserved too. Returns
+    /// whether the pages are available afterwards.
     fn ensure_free_pages(
         &mut self,
         step: &mut BatchStep,
         needed: usize,
+        protected: Option<RequestId>,
     ) -> Result<bool, SchedulerError> {
+        let needed = needed + step_growth_pages(step);
         while (self.kv.stats().pages_free as usize) < needed {
-            if !self.preempt_one(step)? {
+            if !self.preempt_one(step, protected)? {
                 return Ok(false);
             }
         }
@@ -1324,14 +1347,15 @@ impl ContinuousBatcher {
     }
 
     /// Preempts one victim, last-admitted first.
-    fn preempt_one(&mut self, step: &mut BatchStep) -> Result<bool, SchedulerError> {
+    fn preempt_one(
+        &mut self,
+        step: &mut BatchStep,
+        protected: Option<RequestId>,
+    ) -> Result<bool, SchedulerError> {
         let planned: Vec<RequestId> = step.ops.iter().map(ScheduledOp::seq).collect();
-        let victim = self
-            .running
-            .iter()
-            .rev()
-            .copied()
-            .find(|id| !planned.contains(id) && !step.preempted.contains(id));
+        let victim = self.running.iter().rev().copied().find(|id| {
+            Some(*id) != protected && !planned.contains(id) && !step.preempted.contains(id)
+        });
         let Some(victim) = victim else {
             return Ok(false);
         };
@@ -1360,6 +1384,21 @@ impl ContinuousBatcher {
 
 fn invariant(detail: String) -> SchedulerError {
     SchedulerError::Invariant(detail)
+}
+
+/// Pages that forward-bearing ops already planned in this step will allocate when their produced
+/// token is appended in `accept_step`.
+fn step_growth_pages(step: &BatchStep) -> usize {
+    step.ops
+        .iter()
+        .filter(|op| match op {
+            ScheduledOp::Decode { position, .. } => position.is_multiple_of(KV_PAGE_TOKENS),
+            ScheduledOp::PrefillChunk {
+                range, emits_token, ..
+            } => *emits_token && range.end.is_multiple_of(KV_PAGE_TOKENS),
+            _ => false,
+        })
+        .count()
 }
 
 #[cfg(test)]

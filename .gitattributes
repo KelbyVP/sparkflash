@@ -2,3 +2,10 @@
 # A CRLF checkout must not change those bytes.
 reference/encoding/tests/test_output_*.txt text eol=lf
 reference/encoding/tests/test_input_*.json text eol=lf
+
+# The reference tokenizer is SHA-256 pinned by sparkflash-engram (engram_hash);
+# a CRLF checkout on Windows changes the digest and fails TokenizerDigestMismatch.
+# JSON and Rust sources stay LF on every platform for byte-exact fixtures and diffs.
+reference/tokenizer.json text eol=lf
+*.json text eol=lf
+*.rs text eol=lf
