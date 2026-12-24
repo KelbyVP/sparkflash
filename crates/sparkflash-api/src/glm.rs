@@ -72,6 +72,9 @@ impl GlmStreamParser {
 
     /// Feeds one engine delta, returning the fragments that are now unambiguous.
     pub fn feed(&mut self, text: &str) -> Vec<GlmEvent> {
+        if text.is_empty() {
+            return Vec::new();
+        }
         if self.reasoning_done {
             return vec![GlmEvent::Content(text.to_owned())];
         }
@@ -177,6 +180,11 @@ impl InferenceEngine for GlmResponseEngine {
                         stats,
                     } => finished = Some((finish_reason, usage, stats)),
                     EngineEvent::Error { .. } => {
+                        // A proper prefix of `</think>` may still be held in the parser.
+                        // Emit it before the error, or that text never reaches the caller.
+                        for parsed in parser.finish() {
+                            yield glm_engine_event(parsed);
+                        }
                         yield event;
                         return;
                     }
@@ -304,5 +312,102 @@ mod tests {
             collect(parser.feed("nk>def")),
             (String::new(), "def".to_owned())
         );
+    }
+
+    #[test]
+    fn an_empty_delta_emits_no_fragment() {
+        let mut parser = GlmStreamParser::new(false);
+        assert!(parser.feed("").is_empty());
+        assert!(parser.feed("answer").len() == 1);
+        assert!(parser.feed("").is_empty());
+    }
+
+    #[test]
+    fn an_engine_error_flushes_a_held_think_prefix() {
+        let engine = GlmResponseEngine::new(Arc::new(HeldThenError {
+            pieces: vec!["hello</thin".to_owned()],
+        }));
+        let events =
+            futures::executor::block_on(engine.generate(request(true)).collect::<Vec<_>>());
+        let mut reasoning = String::new();
+        let mut saw_error = false;
+        let mut reasoning_before_error = false;
+        for event in &events {
+            match event {
+                EngineEvent::ReasoningDelta(text) => {
+                    if !saw_error {
+                        reasoning_before_error = true;
+                    }
+                    reasoning.push_str(text);
+                }
+                EngineEvent::Error { .. } => saw_error = true,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_error,
+            "the engine error must still be delivered: {events:?}"
+        );
+        assert!(
+            reasoning_before_error,
+            "held reasoning bytes must be flushed before the error: {events:?}"
+        );
+        assert_eq!(
+            reasoning, "hello</thin",
+            "a held suffix of </think> must not be swallowed on error"
+        );
+    }
+
+    fn request(thinking: bool) -> EngineRequest {
+        EngineRequest {
+            request_id: "req-glm".to_owned(),
+            model: "glm".to_owned(),
+            prompt_tokens: vec![1, 2, 3],
+            logprobs: crate::engine::LogprobsRequest::default(),
+            images: Vec::new(),
+            vision: Vec::new(),
+            max_tokens: 64,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            skip_special_tokens: true,
+            thinking,
+            reasoning_effort: Some(75),
+            stop: Vec::new(),
+            seed: None,
+            trace_scopes: 0,
+            trace_steps: 0,
+            constraint: None,
+            forced_tokens: Vec::new(),
+        }
+    }
+
+    struct HeldThenError {
+        pieces: Vec<String>,
+    }
+
+    impl InferenceEngine for HeldThenError {
+        fn model_id(&self) -> &str {
+            "glm"
+        }
+
+        fn generate(&self, _request: EngineRequest) -> BoxStream<'static, EngineEvent> {
+            let mut events = Vec::new();
+            for piece in &self.pieces {
+                events.push(EngineEvent::ContentDelta(piece.clone()));
+            }
+            events.push(EngineEvent::Error {
+                message: "device fault".to_owned(),
+                code: "engine".to_owned(),
+            });
+            Box::pin(futures::stream::iter(events))
+        }
+
+        fn cluster_stats(&self) -> ClusterStatsSnapshot {
+            ClusterStatsSnapshot::default()
+        }
     }
 }

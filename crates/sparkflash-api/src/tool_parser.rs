@@ -954,4 +954,30 @@ mod tests {
             error.message
         );
     }
+
+    #[test]
+    fn malformed_and_unterminated_inputs_refuse_at_every_split() {
+        let malformed = format!(
+            "\n\n<{DSML} calls>\n<{DSML} invoke name=\"x\">\n<{DSML} junk name=\"a\" string=\"true\">v</{DSML} parameter>\n</{DSML} invoke>\n</{DSML} calls>"
+        );
+        let unterminated = format!(
+            "\n\n<{DSML} calls>\n<{DSML} invoke name=\"x\">\n<{DSML} parameter name=\"a\" string=\"true\">unfinished"
+        );
+        for text in [malformed, unterminated] {
+            assert!(
+                parse_completion(&text).is_none(),
+                "the buffered parser keeps a malformed block as content"
+            );
+            let expected = stream(&text, &[])
+                .expect_err("the one-shot stream refuses")
+                .message;
+            let mut boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+            boundaries.push(text.len());
+            for split in boundaries {
+                let error =
+                    stream(&text, &[split]).expect_err("every split refuses the malformed stream");
+                assert_eq!(error.message, expected, "split at byte {split} of {text:?}");
+            }
+        }
+    }
 }

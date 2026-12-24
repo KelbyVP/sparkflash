@@ -914,4 +914,78 @@ mod tests {
             assert_eq!(got, want, "split at byte {split}");
         }
     }
+
+    fn streamed(text: &str, thinking: bool, splits: &[usize]) -> ParsedQwenCompletion {
+        let mut parser = QwenStreamParser::new(thinking);
+        let mut events = Vec::new();
+        let mut start = 0usize;
+        for &split in splits {
+            events.extend(parser.feed(&text[start..split]));
+            start = split;
+        }
+        events.extend(parser.feed(&text[start..]));
+        events.extend(parser.finish());
+        let mut got = ParsedQwenCompletion {
+            reasoning: String::new(),
+            content: String::new(),
+            tool_calls: Vec::new(),
+        };
+        for event in events {
+            match event {
+                QwenEvent::Reasoning(text) => got.reasoning.push_str(&text),
+                QwenEvent::Content(text) => got.content.push_str(&text),
+                QwenEvent::ArgumentFragment {
+                    index,
+                    name,
+                    arguments,
+                } => {
+                    assert_eq!(index, got.tool_calls.len());
+                    got.tool_calls.push(ParsedQwenToolCall { name, arguments });
+                }
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn tricky_answers_match_the_one_shot_parse_at_every_split() {
+        let texts = [
+            "<think>\nhello</think>\n\nanswer".to_owned(),
+            format!(
+                "<think>\nreason</think>\n\n{}\n{}",
+                call(
+                    "first",
+                    &parameter("x", "{\"nested\": {\"text\": \"a\\\"b\\\\c\"}}")
+                ),
+                call("second", &parameter("y", "[1, 2.5, true, null]"))
+            ),
+            format!(
+                "pre{}post",
+                call("only", &parameter("v", "value with spaces"))
+            ),
+            "<tool_call>\n<function=broken>\n".to_owned(),
+            "<tool_call>\n<function=a>\n<parameter=x>\nvalue".to_owned(),
+            "<think>\nunclosed".to_owned(),
+            "<think>".to_owned(),
+            "<thi".to_owned(),
+            "hello</think>\n\nplain".to_owned(),
+            "<think></think>".to_owned(),
+        ];
+        for text in &texts {
+            for thinking in [false, true] {
+                let want = parse_completion(text, thinking);
+                let boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+                let mut splits: Vec<Vec<usize>> =
+                    boundaries.iter().map(|&split| vec![split]).collect();
+                splits.push(boundaries.clone());
+                for split_list in splits {
+                    let got = streamed(text, thinking, &split_list);
+                    assert_eq!(
+                        got, want,
+                        "text={text:?} thinking={thinking} splits={split_list:?}"
+                    );
+                }
+            }
+        }
+    }
 }
