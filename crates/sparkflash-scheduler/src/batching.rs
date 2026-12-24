@@ -1093,8 +1093,14 @@ impl ContinuousBatcher {
                 self.lookup_mut(id).expect("known").phase = RequestPhase::Finished;
             }
             RequestPhase::Swapped => {
+                // Preempt already returned the pages and left an empty handle.
+                // Drop that handle the same way a running request does.
+                // release() on an empty table does not return the pages again.
                 self.swapped.retain(|candidate| *candidate != id);
-                self.lookup_mut(id).expect("known").phase = RequestPhase::Finished;
+                self.finish(id)?;
+                let request = self.lookup_mut(id).expect("known");
+                request.phase = RequestPhase::Finished;
+                request.swap_bytes = 0;
             }
             RequestPhase::Prefill | RequestPhase::Decode => {
                 self.running.retain(|candidate| *candidate != id);

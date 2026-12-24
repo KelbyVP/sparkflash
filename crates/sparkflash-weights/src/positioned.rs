@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Positioned file reads and writes that do not move the file cursor.
+//! Positioned file reads and writes.
 //!
-//! Unix calls these `pread` and `pwrite` (`FileExt::read_exact_at`). Windows
-//! has the same operations as `seek_read` and `seek_write`, and a short read
-//! is normal there, so the Windows side loops until the buffer is full.
+//! Unix calls these `pread` and `pwrite` (`FileExt::read_exact_at`). Those
+//! calls do not move the file cursor. Windows calls `seek_read` and
+//! `seek_write`, which pass the offset to `NtReadFile` and `NtWriteFile`.
+//! One call reads or writes that offset, and it also moves the shared cursor
+//! to the end of the transfer. A short transfer is normal on Windows, so
+//! that side loops until the buffer is full. A Windows caller must not follow
+//! one of these calls with a cursor read on the same handle.
 
 use std::fs::File;
 use std::io::{self, ErrorKind};
@@ -64,6 +68,20 @@ impl PositionedFile for File {
     }
 }
 
+/// `NtReadFile` takes a signed 64-bit position. `u64::MAX` and `u64::MAX - 1`
+/// are the append and current-cursor sentinels, and adding a transfer length
+/// to either one overflows.
+#[cfg(windows)]
+fn absolute_offset(offset: u64) -> io::Result<u64> {
+    if offset > i64::MAX as u64 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "file offset does not fit in a signed 64-bit position",
+        ));
+    }
+    Ok(offset)
+}
+
 #[cfg(windows)]
 fn read_full(
     mut buf: &mut [u8],
@@ -71,7 +89,8 @@ fn read_full(
     mut read: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
 ) -> io::Result<()> {
     while !buf.is_empty() {
-        match read(buf, offset) {
+        let at = absolute_offset(offset)?;
+        match read(buf, at) {
             Ok(0) => {
                 return Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
@@ -79,8 +98,11 @@ fn read_full(
                 ));
             }
             Ok(n) => {
-                buf = &mut buf[n..];
-                offset += u64::try_from(n).expect("a read length fits in u64");
+                let n = u64::try_from(n).expect("a read length fits in u64");
+                buf = &mut buf[n as usize..];
+                offset = offset.checked_add(n).ok_or_else(|| {
+                    io::Error::new(ErrorKind::InvalidInput, "file offset overflow")
+                })?;
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
@@ -96,7 +118,8 @@ fn write_full(
     mut write: impl FnMut(&[u8], u64) -> io::Result<usize>,
 ) -> io::Result<()> {
     while !buf.is_empty() {
-        match write(buf, offset) {
+        let at = absolute_offset(offset)?;
+        match write(buf, at) {
             Ok(0) => {
                 return Err(io::Error::new(
                     ErrorKind::WriteZero,
@@ -104,8 +127,11 @@ fn write_full(
                 ));
             }
             Ok(n) => {
-                buf = &buf[n..];
-                offset += u64::try_from(n).expect("a write length fits in u64");
+                let n = u64::try_from(n).expect("a write length fits in u64");
+                buf = &buf[n as usize..];
+                offset = offset.checked_add(n).ok_or_else(|| {
+                    io::Error::new(ErrorKind::InvalidInput, "file offset overflow")
+                })?;
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
@@ -130,5 +156,73 @@ mod tests {
         let mut past_end = [0u8; 8];
         let error = PositionedFile::read_exact_at(&file, &mut past_end, 4).expect_err("short");
         assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    }
+
+    /// Two threads read different offsets of one file. The helper must pass each offset
+    /// itself. A shared `Seek` plus `Read` would mix the two ranges.
+    #[test]
+    fn concurrent_offset_reads_do_not_share_the_file_cursor() {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("concurrent.bin");
+        let bytes: Vec<u8> = (0..64).map(|index| index as u8).collect();
+        std::fs::write(&path, &bytes).expect("write");
+        let file = Arc::new(File::open(&path).expect("open"));
+        let mut handles = Vec::new();
+        for start in [0u64, 16, 32, 48] {
+            let file = Arc::clone(&file);
+            let slice = bytes[start as usize..start as usize + 8].to_vec();
+            handles.push(thread::spawn(move || {
+                let mut buf = [0u8; 8];
+                for _ in 0..32 {
+                    PositionedFile::read_exact_at(&*file, &mut buf, start).expect("read");
+                    assert_eq!(buf, slice.as_slice());
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread");
+        }
+        let mut cursor = [0u8; 4];
+        file.as_ref()
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.as_ref().read_exact(&mut cursor))
+            .expect("cursor read");
+        assert_eq!(cursor, bytes[..4]);
+    }
+
+    /// `u64::MAX` and `u64::MAX - 1` are Windows file-position sentinels
+    /// (`FILE_WRITE_TO_END_OF_FILE` and `FILE_USE_FILE_POINTER_POSITION`).
+    /// A numeric offset must not append, must not read the cursor, and must
+    /// not panic when the helper advances the offset.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_sentinel_offset_is_refused() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sentinel.bin");
+        let bytes: Vec<u8> = (0..16).map(|index| index as u8).collect();
+        std::fs::write(&path, &bytes).expect("write");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open");
+        file.seek(SeekFrom::Start(2)).expect("seek");
+        let mut buf = [0u8; 4];
+        let error = PositionedFile::read_exact_at(&file, &mut buf, u64::MAX - 1)
+            .expect_err("u64::MAX - 1 is the current-position sentinel");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let error = PositionedFile::write_all_at(&file, b"ZZZZ", u64::MAX)
+            .expect_err("u64::MAX is the append sentinel");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        file.seek(SeekFrom::Start(0)).expect("rewind");
+        let mut all = [0u8; 16];
+        file.read_exact(&mut all).expect("read");
+        assert_eq!(all.as_slice(), bytes.as_slice());
     }
 }

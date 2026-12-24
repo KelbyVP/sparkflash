@@ -292,7 +292,10 @@ fn open_for_direct_read(path: &Path, want_direct: bool) -> Result<(std::fs::File
     Ok((file, false))
 }
 
-/// Reads `buf.len()` bytes at `offset` without moving the file cursor.
+/// Reads `buf.len()` bytes at `offset`.
+///
+/// Unix `pread` leaves the cursor where it was. Windows `seek_read` moves the
+/// shared cursor to the end of the transfer.
 fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -306,6 +309,12 @@ fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::
         let mut buf = buf;
         let mut offset = offset;
         while !buf.is_empty() {
+            if offset > i64::MAX as u64 {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "file offset does not fit in a signed 64-bit position",
+                ));
+            }
             match FileExt::seek_read(file, buf, offset) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
@@ -314,8 +323,11 @@ fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::
                     ));
                 }
                 Ok(read) => {
-                    buf = &mut buf[read..];
-                    offset += u64::try_from(read).expect("a read length fits in u64");
+                    let read = u64::try_from(read).expect("a read length fits in u64");
+                    buf = &mut buf[read as usize..];
+                    offset = offset.checked_add(read).ok_or_else(|| {
+                        std::io::Error::new(ErrorKind::InvalidInput, "file offset overflow")
+                    })?;
                 }
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),

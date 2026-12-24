@@ -792,7 +792,10 @@ fn open_direct_or_buffered(path: &Path, alignment: u64) -> Result<(File, u64, bo
     }
 }
 
-/// Reads `buf.len()` bytes at `offset` without moving the file cursor.
+/// Reads `buf.len()` bytes at `offset`.
+///
+/// Unix `pread` leaves the cursor where it was. Windows `seek_read` moves the
+/// shared cursor to the end of the transfer.
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -805,6 +808,12 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
         let mut buf = buf;
         let mut offset = offset;
         while !buf.is_empty() {
+            if offset > i64::MAX as u64 {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "file offset does not fit in a signed 64-bit position",
+                ));
+            }
             match FileExt::seek_read(file, buf, offset) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
@@ -813,8 +822,11 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
                     ));
                 }
                 Ok(read) => {
-                    buf = &mut buf[read..];
-                    offset += u64::try_from(read).expect("a read length fits in u64");
+                    let read = u64::try_from(read).expect("a read length fits in u64");
+                    buf = &mut buf[read as usize..];
+                    offset = offset.checked_add(read).ok_or_else(|| {
+                        std::io::Error::new(ErrorKind::InvalidInput, "file offset overflow")
+                    })?;
                 }
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
@@ -824,7 +836,10 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
     }
 }
 
-/// Writes every byte of `buf` at `offset` without moving the file cursor.
+/// Writes every byte of `buf` at `offset`.
+///
+/// Unix `pwrite` leaves the cursor where it was. Windows `seek_write` moves the
+/// shared cursor to the end of the transfer.
 fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -837,6 +852,12 @@ fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
         let mut buf = buf;
         let mut offset = offset;
         while !buf.is_empty() {
+            if offset > i64::MAX as u64 {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "file offset does not fit in a signed 64-bit position",
+                ));
+            }
             match FileExt::seek_write(file, buf, offset) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
@@ -845,8 +866,11 @@ fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
                     ));
                 }
                 Ok(wrote) => {
-                    buf = &buf[wrote..];
-                    offset += u64::try_from(wrote).expect("a write length fits in u64");
+                    let wrote = u64::try_from(wrote).expect("a write length fits in u64");
+                    buf = &buf[wrote as usize..];
+                    offset = offset.checked_add(wrote).ok_or_else(|| {
+                        std::io::Error::new(ErrorKind::InvalidInput, "file offset overflow")
+                    })?;
                 }
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),

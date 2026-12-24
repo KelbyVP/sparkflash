@@ -273,9 +273,9 @@ pub(crate) fn load_converted(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::FileExt;
-
     use std::fs;
+
+    use sparkflash_weights::positioned::PositionedFile;
 
     use sparkflash_weights::rank_file::{
         PREAMBLE_BYTES, Slot, find_converted_rank_file, rank_file_name,
@@ -292,8 +292,8 @@ mod tests {
             .open(path)
             .unwrap();
         let mut byte = [0u8];
-        file.read_exact_at(&mut byte, at).unwrap();
-        file.write_all_at(&[byte[0] ^ 1], at).unwrap();
+        PositionedFile::read_exact_at(&file, &mut byte, at).unwrap();
+        PositionedFile::write_all_at(&file, &[byte[0] ^ 1], at).unwrap();
     }
 
     /// The file a solo launch reads.

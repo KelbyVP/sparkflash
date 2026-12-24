@@ -514,6 +514,83 @@ fn submission_and_accept_step_refuse_mismatched_work() {
 }
 
 #[test]
+fn a_cancelled_swapped_request_drops_its_kv_handle() {
+    let mut config = small();
+    config.max_num_seqs = 2;
+    config.kv_pages = 4;
+    config.prefill_chunk_tokens = 4096;
+    config.max_num_batched_tokens = 8192;
+    let mut batcher = ContinuousBatcher::new(config).expect("batcher");
+    batcher.submit(prompt(128, 0), 80).expect("submit");
+    batcher.submit(prompt(128, 1000), 80).expect("submit");
+    let mut victim = None;
+    for _ in 0..40 {
+        let step = batcher.plan_step().expect("plan");
+        if let Some(&id) = step.preempted.first() {
+            victim = Some(id);
+            let produced = produced_for(&step);
+            batcher.accept_step(&step, &produced).expect("accept");
+            break;
+        }
+        let produced = produced_for(&step);
+        batcher.accept_step(&step, &produced).expect("accept");
+    }
+    let victim = victim.expect("the 4-page pool preempts one of the two prompts");
+    assert_eq!(
+        batcher.request(victim).expect("known").phase,
+        RequestPhase::Swapped
+    );
+    let before = batcher.snapshot();
+    assert_eq!(before.kv.sequences, 2, "the preempted handle is still live");
+    batcher.cancel(victim).expect("cancel the swapped request");
+    let after = batcher.snapshot();
+    assert_eq!(
+        after
+            .requests
+            .iter()
+            .find(|request| request.id == victim)
+            .expect("known")
+            .phase,
+        RequestPhase::Finished
+    );
+    assert!(
+        !batcher.swapped().contains(&victim),
+        "a cancelled request leaves the swap queue"
+    );
+    assert_eq!(
+        after.kv.sequences, 1,
+        "cancelling a swapped request must drop the preempted KV handle"
+    );
+    assert_eq!(
+        after.kv.pages_free, before.kv.pages_free,
+        "preempt already returned the pages; cancel must not free them again"
+    );
+    assert_eq!(
+        after.kv.tails_free, before.kv.tails_free,
+        "preempt already returned the tail; cancel must not free it again"
+    );
+    batcher.check_invariants().expect("invariants after cancel");
+    batcher.cancel(victim).expect("a second cancel is a no-op");
+    assert_eq!(batcher.snapshot().kv.sequences, 1);
+}
+
+/// The tokens a step's producing ops would emit, in op order.
+fn produced_for(step: &BatchStep) -> Vec<(RequestId, u32)> {
+    step.ops
+        .iter()
+        .filter(|op| op.produces_token())
+        .map(|op| {
+            let position = match op {
+                ScheduledOp::Decode { position, .. } => *position,
+                ScheduledOp::PrefillChunk { range, .. } => range.end,
+                _ => unreachable!("only decodes and emitting chunks produce tokens"),
+            };
+            (op.seq(), token_for(op.seq(), position))
+        })
+        .collect()
+}
+
+#[test]
 fn a_cancelled_request_frees_its_kv_and_leaves_the_other_alone() {
     let mut config = small();
     config.prefill_chunk_tokens = 2;

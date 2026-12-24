@@ -78,7 +78,6 @@ pub mod fabric;
 pub mod host_bridge;
 pub mod layout;
 pub mod microbench;
-#[cfg(unix)]
 pub mod nccl;
 pub mod oneshot;
 pub mod probe;

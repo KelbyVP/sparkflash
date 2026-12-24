@@ -168,7 +168,7 @@ impl CheckpointRows {
             out.copy_from_slice(&bytes);
             return Ok(());
         };
-        use std::os::unix::fs::FileExt;
+        use sparkflash_weights::positioned::PositionedFile;
         let mut cursor = 0usize;
         for &(offset, len) in ranges {
             let end = offset
@@ -181,13 +181,12 @@ impl CheckpointRows {
                 ));
             }
             if len > 0 {
-                resolved
-                    .file
-                    .read_exact_at(
-                        &mut out[cursor..cursor + len],
-                        resolved.data_offset + offset,
-                    )
-                    .map_err(|error| format!("PLE shard {shard} pread: {error}"))?;
+                PositionedFile::read_exact_at(
+                    resolved.file.as_ref(),
+                    &mut out[cursor..cursor + len],
+                    resolved.data_offset + offset,
+                )
+                .map_err(|error| format!("PLE shard {shard} pread: {error}"))?;
             }
             cursor += len;
         }
