@@ -745,3 +745,39 @@ fn a_cancelled_request_frees_its_kv_and_leaves_the_other_alone() {
         "the cancelled request is not a completion"
     );
 }
+
+#[test]
+fn a_request_exceeding_kv_pool_capacity_is_refused_without_stalling_peers() {
+    let mut config = small();
+    config.max_num_seqs = 2;
+    config.kv_pages = 4;
+    config.kv_tails = 2;
+    config.prefill_chunk_tokens = 4096;
+    config.max_num_batched_tokens = 8192;
+    let mut batcher = ContinuousBatcher::new(config).expect("batcher");
+
+    let first = batcher.submit(prompt(60, 0), 20).expect("submit A");
+    // 190 prompt + 80 completion = 270 tokens (5 pages) > 4-page pool (256 tokens).
+    assert!(
+        batcher.submit(prompt(190, 1000), 80).is_err(),
+        "a request whose total KV footprint exceeds kv_pages must be refused at submit"
+    );
+    // 256 prompt + 1 completion = 257 tokens (5 pages) > 4-page pool.
+    assert!(
+        batcher.submit(prompt(256, 2000), 1).is_err(),
+        "a prompt filling all 4 pages plus 1 completion token needs a 5th page and must be refused"
+    );
+
+    // 190 prompt + 66 completion = 256 tokens (exact 4-page pool boundary) must succeed,
+    // preempt A when crossing token 192, finish all 66 tokens, and let A swap back in and finish.
+    let boundary = batcher
+        .submit(prompt(190, 3000), 66)
+        .expect("submit exact 4-page boundary request");
+    run(&mut batcher, 400);
+    assert_eq!(batcher.request(first).expect("known").generated_tokens, 20);
+    assert_eq!(
+        batcher.request(boundary).expect("known").generated_tokens,
+        66
+    );
+    assert_eq!(batcher.stats().finished, 2);
+}

@@ -870,6 +870,21 @@ impl ContinuousBatcher {
                 "a batched request needs a positive completion cap".to_owned(),
             ));
         }
+        let total_tokens = prompt.len().checked_add(max_new_tokens).ok_or_else(|| {
+            SchedulerError::InvalidArgument(
+                "a batched request prompt plus completion cap overflows usize".to_owned(),
+            )
+        })?;
+        let needed_pages = pages_for(total_tokens);
+        if needed_pages > self.config.kv_pages as usize {
+            return Err(SchedulerError::InvalidArgument(format!(
+                "a {} token prompt with a {} token completion cap needs {} KV pages, exceeding the {} page pool",
+                prompt.len(),
+                max_new_tokens,
+                needed_pages,
+                self.config.kv_pages
+            )));
+        }
         let id = RequestId(self.next_id);
         self.next_id += 1;
         self.requests.push(Request {

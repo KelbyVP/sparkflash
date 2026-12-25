@@ -432,12 +432,14 @@ fn a_device_with_a_larger_logical_block_size_falls_back_honestly() {
     let root = std::env::var_os("SPARK_ENGRAM_DIRECT_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/var/tmp"));
-    let dir = root.join("sparkflash-engram-alignment");
-    if std::fs::create_dir_all(&dir).is_err() {
-        eprintln!("skipping: {} is not writable", dir.display());
+    let Ok(dir) = tempfile::Builder::new()
+        .prefix("sparkflash-engram-alignment-")
+        .tempdir_in(&root)
+    else {
+        eprintln!("skipping: {} is not writable", root.display());
         return;
-    }
-    let path = dir.join("engram-l1-r0of4.bin");
+    };
+    let path = dir.path().join("engram-l1-r0of4.bin");
     synthetic::write_dense_table(&path, 1, 0, 41);
     let spec = synthetic::spec(1, 0, 0, 4, &path, 0, 41, 41, 512);
     let mut warnings = Vec::new();
