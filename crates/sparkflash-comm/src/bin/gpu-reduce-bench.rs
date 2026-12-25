@@ -81,7 +81,9 @@ const LAYER_BYTES: [usize; 2] = [10_240, 20_480];
 /// Loads libcuda.so.1 at run time and binds the handful of driver entry points this bench needs.
 /// No build-time CUDA dependency: the release binary is the same one that runs without a GPU.
 mod cuda {
-    use std::ffi::{CStr, c_int, c_void};
+    #[cfg(unix)]
+    use std::ffi::CStr;
+    use std::ffi::{c_int, c_void};
     use std::ptr;
 
     pub type Result<T> = std::result::Result<T, String>;
@@ -92,6 +94,7 @@ mod cuda {
 
     pub const CUDA_SUCCESS: CuResult = 0;
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct Api {
         _library: *mut c_void,
         cu_init: unsafe extern "C" fn(c_int) -> CuResult,
@@ -113,6 +116,7 @@ mod cuda {
         _context: CuContext,
     }
 
+    #[cfg(unix)]
     fn symbol(handle: *mut c_void, name: &str) -> Result<*mut c_void> {
         let cname = std::ffi::CString::new(name).map_err(|error| error.to_string())?;
         // SAFETY: handle is a live dlopen handle and the name is a nul-terminated C string.
@@ -123,6 +127,7 @@ mod cuda {
         Ok(pointer)
     }
 
+    #[cfg(unix)]
     macro_rules! bind {
         ($handle:expr, $name:literal, $ty:ty) => {{
             let pointer = symbol($handle, $name)?;
@@ -135,84 +140,94 @@ mod cuda {
     impl Cuda {
         /// Opens the driver and makes device 0's primary context current on this thread.
         pub fn open() -> Result<Self> {
-            let name = std::ffi::CString::new("libcuda.so.1").map_err(|e| e.to_string())?;
-            // SAFETY: dlopen with RTLD_NOW on a soname; the handle is owned by Api.
-            let library = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW) };
-            if library.is_null() {
-                let detail = unsafe { CStr::from_ptr(libc::dlerror()) }
-                    .to_string_lossy()
-                    .into_owned();
-                return Err(format!("dlopen libcuda.so.1: {detail}"));
+            #[cfg(not(unix))]
+            {
+                return Err(
+                    "libcuda.so.1 is loaded with dlopen, which this host does not provide"
+                        .to_owned(),
+                );
             }
-            let api = Api {
-                _library: library,
-                cu_init: bind!(library, "cuInit", unsafe extern "C" fn(c_int) -> CuResult),
-                cu_device_get: bind!(
-                    library,
-                    "cuDeviceGet",
-                    unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult
-                ),
-                cu_device_primary_ctx_retain: bind!(
-                    library,
-                    "cuDevicePrimaryCtxRetain",
-                    unsafe extern "C" fn(*mut CuContext, CuDevice) -> CuResult
-                ),
-                cu_ctx_set_current: bind!(
-                    library,
-                    "cuCtxSetCurrent",
-                    unsafe extern "C" fn(CuContext) -> CuResult
-                ),
-                cu_mem_alloc: bind!(
-                    library,
-                    "cuMemAlloc_v2",
-                    unsafe extern "C" fn(*mut u64, usize) -> CuResult
-                ),
-                cu_mem_free: bind!(
-                    library,
-                    "cuMemFree_v2",
-                    unsafe extern "C" fn(u64) -> CuResult
-                ),
-                cu_memcpy_htod: bind!(
-                    library,
-                    "cuMemcpyHtoD_v2",
-                    unsafe extern "C" fn(u64, *const c_void, usize) -> CuResult
-                ),
-                cu_memcpy_dtoh: bind!(
-                    library,
-                    "cuMemcpyDtoH_v2",
-                    unsafe extern "C" fn(*mut c_void, u64, usize) -> CuResult
-                ),
-                cu_stream_create: bind!(
-                    library,
-                    "cuStreamCreate",
-                    unsafe extern "C" fn(*mut CuStream, u32) -> CuResult
-                ),
-                cu_stream_synchronize: bind!(
-                    library,
-                    "cuStreamSynchronize",
-                    unsafe extern "C" fn(CuStream) -> CuResult
-                ),
-                cu_stream_destroy: bind!(
-                    library,
-                    "cuStreamDestroy_v2",
-                    unsafe extern "C" fn(CuStream) -> CuResult
-                ),
-            };
-            // SAFETY: every call below passes the out-parameters the driver documents.
-            unsafe {
-                check((api.cu_init)(0), "cuInit")?;
-                let mut device: CuDevice = 0;
-                check((api.cu_device_get)(&mut device, 0), "cuDeviceGet")?;
-                let mut context: CuContext = ptr::null_mut();
-                check(
-                    (api.cu_device_primary_ctx_retain)(&mut context, device),
-                    "cuDevicePrimaryCtxRetain",
-                )?;
-                check((api.cu_ctx_set_current)(context), "cuCtxSetCurrent")?;
-                Ok(Self {
-                    api,
-                    _context: context,
-                })
+            #[cfg(unix)]
+            {
+                let name = std::ffi::CString::new("libcuda.so.1").map_err(|e| e.to_string())?;
+                // SAFETY: dlopen with RTLD_NOW on a soname; the handle is owned by Api.
+                let library = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW) };
+                if library.is_null() {
+                    let detail = unsafe { CStr::from_ptr(libc::dlerror()) }
+                        .to_string_lossy()
+                        .into_owned();
+                    return Err(format!("dlopen libcuda.so.1: {detail}"));
+                }
+                let api = Api {
+                    _library: library,
+                    cu_init: bind!(library, "cuInit", unsafe extern "C" fn(c_int) -> CuResult),
+                    cu_device_get: bind!(
+                        library,
+                        "cuDeviceGet",
+                        unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult
+                    ),
+                    cu_device_primary_ctx_retain: bind!(
+                        library,
+                        "cuDevicePrimaryCtxRetain",
+                        unsafe extern "C" fn(*mut CuContext, CuDevice) -> CuResult
+                    ),
+                    cu_ctx_set_current: bind!(
+                        library,
+                        "cuCtxSetCurrent",
+                        unsafe extern "C" fn(CuContext) -> CuResult
+                    ),
+                    cu_mem_alloc: bind!(
+                        library,
+                        "cuMemAlloc_v2",
+                        unsafe extern "C" fn(*mut u64, usize) -> CuResult
+                    ),
+                    cu_mem_free: bind!(
+                        library,
+                        "cuMemFree_v2",
+                        unsafe extern "C" fn(u64) -> CuResult
+                    ),
+                    cu_memcpy_htod: bind!(
+                        library,
+                        "cuMemcpyHtoD_v2",
+                        unsafe extern "C" fn(u64, *const c_void, usize) -> CuResult
+                    ),
+                    cu_memcpy_dtoh: bind!(
+                        library,
+                        "cuMemcpyDtoH_v2",
+                        unsafe extern "C" fn(*mut c_void, u64, usize) -> CuResult
+                    ),
+                    cu_stream_create: bind!(
+                        library,
+                        "cuStreamCreate",
+                        unsafe extern "C" fn(*mut CuStream, u32) -> CuResult
+                    ),
+                    cu_stream_synchronize: bind!(
+                        library,
+                        "cuStreamSynchronize",
+                        unsafe extern "C" fn(CuStream) -> CuResult
+                    ),
+                    cu_stream_destroy: bind!(
+                        library,
+                        "cuStreamDestroy_v2",
+                        unsafe extern "C" fn(CuStream) -> CuResult
+                    ),
+                };
+                // SAFETY: every call below passes the out-parameters the driver documents.
+                unsafe {
+                    check((api.cu_init)(0), "cuInit")?;
+                    let mut device: CuDevice = 0;
+                    check((api.cu_device_get)(&mut device, 0), "cuDeviceGet")?;
+                    let mut context: CuContext = ptr::null_mut();
+                    check(
+                        (api.cu_device_primary_ctx_retain)(&mut context, device),
+                        "cuDevicePrimaryCtxRetain",
+                    )?;
+                    check((api.cu_ctx_set_current)(context), "cuCtxSetCurrent")?;
+                    Ok(Self {
+                        api,
+                        _context: context,
+                    })
+                }
             }
         }
 

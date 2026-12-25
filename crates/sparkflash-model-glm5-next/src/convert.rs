@@ -212,7 +212,8 @@ pub fn convert_rank<S: WeightSource + ?Sized>(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::FileExt;
+
+    use sparkflash_weights::positioned::PositionedFile;
 
     use sparkflash_weights::rank_file::{PREAMBLE_BYTES, Slot, rank_file_name};
     use sparkflash_weights::safetensors::{INDEX_NAME, SafeTensorsSource};
@@ -232,8 +233,8 @@ mod tests {
             .open(path)
             .unwrap();
         let mut byte = [0u8];
-        file.read_exact_at(&mut byte, at).unwrap();
-        file.write_all_at(&[byte[0] ^ 1], at).unwrap();
+        PositionedFile::read_exact_at(&file, &mut byte, at).unwrap();
+        PositionedFile::write_all_at(&file, &[byte[0] ^ 1], at).unwrap();
     }
 
     /// Both ranks of a two-rank world written, checked and replayed: the files are the same bytes

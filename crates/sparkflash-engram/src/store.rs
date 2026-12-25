@@ -41,12 +41,12 @@
 //! cannot produce a read past EOF.
 
 use std::fs::File;
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
-use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
-use memmap2::{Advice, Mmap};
+use crate::platform;
+
+use anyhow::{Context, Result, ensure};
+use memmap2::Mmap;
 
 use crate::layout::{ENGRAM_HEAD_DIM, ENGRAM_LAYERS, ENGRAM_ROW_BYTES};
 use crate::packer::{PAD_SCALE_BYTE, align_up};
@@ -595,7 +595,10 @@ pub fn alignment_from_block_sizes(logical: Option<u64>, preferred: Option<u64>) 
 /// `[MIN_ALIGN_BYTES]`..=`[MAX_ALIGN_BYTES]`, then `[DEFAULT_ALIGN_BYTES]`.
 #[must_use]
 pub fn device_alignment(path: &Path) -> u64 {
-    alignment_from_block_sizes(logical_block_size(path), preferred_io_size(path))
+    alignment_from_block_sizes(
+        platform::logical_block_size(path),
+        platform::preferred_io_size(path),
+    )
 }
 
 /// Window a table's reads actually use.
@@ -610,60 +613,9 @@ pub fn effective_window(window_bytes: u64, align_bytes: u64) -> u64 {
     window_bytes.max(align).div_ceil(align) * align
 }
 
-/// Logical block size of the device behind `path`, when it can be determined.
-fn logical_block_size(path: &Path) -> Option<u64> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if let Some(size) = sysfs_logical_block_size(metadata.dev()) {
-        return Some(size);
-    }
-    // A path that *is* a block device is not reachable through /sys/dev/block by st_dev on
-    // every kernel, so ask the device itself.
-    if metadata.file_type().is_block_device() {
-        return blksszget(path);
-    }
-    None
-}
-
-/// `/sys/dev/block/<major>:<minor>/queue/logical_block_size` for a device number.
-fn sysfs_logical_block_size(device: u64) -> Option<u64> {
-    let (major, minor) = (libc::major(device), libc::minor(device));
-    let path = PathBuf::from(format!(
-        "/sys/dev/block/{major}:{minor}/queue/logical_block_size"
-    ));
-    std::fs::read_to_string(path)
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|size| *size >= MIN_ALIGN_BYTES)
-}
-
-/// `BLKSSZGET` on a block-device path: the same number `blockdev --getss` prints.
-fn blksszget(path: &Path) -> Option<u64> {
-    use std::os::unix::io::AsRawFd;
-    let file = File::open(path).ok()?;
-    let mut size: libc::c_int = 0;
-    // SAFETY: BLKSSZGET writes one c_int through the pointer for a block-device descriptor.
-    let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::BLKSSZGET, &mut size) };
-    (result == 0 && size >= MIN_ALIGN_BYTES as libc::c_int).then_some(size as u64)
-}
-
-/// `statx`'s `stx_blksize` (Rust exposes it as `MetadataExt::blksize`).
-fn preferred_io_size(path: &Path) -> Option<u64> {
-    std::fs::metadata(path)
-        .ok()
-        .map(|metadata| metadata.blksize())
-}
-
-/// True for the errors a kernel returns when it cannot satisfy an `O_DIRECT` request: a
-/// request that is not a multiple of the device's logical block size, or a filesystem that
-/// does not support direct I/O at all. (`ENOTSUP` and `EOPNOTSUPP` are the same value on
-/// Linux.)
+/// True for the errors a kernel returns when it cannot satisfy an `O_DIRECT` request.
 fn is_alignment_error(error: &std::io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::EINVAL) | Some(libc::ENOTSUP)
-    )
+    platform::is_alignment_error(error)
 }
 
 /// One opened rank file plus the handles the chosen backend needs.
@@ -995,7 +947,7 @@ impl DirectTable {
             .filter(|_| offset.is_multiple_of(align) && len.is_multiple_of(align))
             .filter(|_| (buf.as_ptr() as usize).is_multiple_of(align as usize));
         match direct {
-            Some(file) => match file.read_exact_at(buf, offset) {
+            Some(file) => match platform::read_exact_at(file, buf, offset) {
                 Ok(()) => {
                     self.read_ops
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1044,7 +996,7 @@ impl DirectTable {
                 );
                 buf.copy_from_slice(&map[start..end]);
             }
-            None => entry.buffered.read_exact_at(buf, offset).with_context(|| {
+            None => platform::read_exact_at(&entry.buffered, buf, offset).with_context(|| {
                 format!(
                     "buffered read of {len} bytes at {offset} from {}",
                     entry.spec.path.display()
@@ -1128,7 +1080,6 @@ pub fn open_direct(path: &Path) -> Result<File> {
 
 /// As `[open_direct]`, with a known alignment and file length.
 fn open_direct_aligned(path: &Path, align: u64, file_bytes: u64) -> Result<File> {
-    use std::os::unix::ffi::OsStrExt;
     ensure!(
         (MIN_ALIGN_BYTES..=MAX_ALIGN_BYTES).contains(&align),
         "{} needs a {align}-byte O_DIRECT alignment; this reader serves \
@@ -1141,41 +1092,20 @@ fn open_direct_aligned(path: &Path, align: u64, file_bytes: u64) -> Result<File>
         "{} is {file_bytes} bytes, shorter than one {align}-byte direct-I/O unit",
         path.display()
     );
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .with_context(|| format!("path {} contains a NUL byte", path.display()))?;
-    // SAFETY: c_path is a valid NUL-terminated string that outlives the call.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECT | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let error = std::io::Error::last_os_error();
-        bail!("open O_DIRECT {}: {error}", path.display());
-    }
-    // SAFETY: fd is a fresh descriptor owned by this process, handed to File exactly once.
-    let file = unsafe { File::from_raw_fd(fd) };
+    let file = platform::open_direct_file(path)?;
     let mut probe = AlignedBuffer::new(probe_len as usize);
-    file.read_exact_at(probe.as_mut_slice(), 0)
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "O_DIRECT probe read of {probe_len} bytes at 0 on {} failed ({error})",
-                path.display()
-            )
-        })?;
+    platform::read_exact_at(&file, probe.as_mut_slice(), 0).map_err(|error| {
+        anyhow::anyhow!(
+            "O_DIRECT probe read of {probe_len} bytes at 0 on {} failed ({error})",
+            path.display()
+        )
+    })?;
     Ok(file)
 }
 
 /// Maps a rank file read-only and advises random access.
 fn map_file(file: &File, path: &Path) -> Result<Mmap> {
-    // SAFETY: the mapping is read-only, and it keeps its own reference to the file, so it
-    // stays valid after the descriptor is dropped.
-    let map =
-        unsafe { Mmap::map(file) }.with_context(|| format!("mmap rank file {}", path.display()))?;
-    map.advise(Advice::Random)
-        .with_context(|| format!("advise MADV_RANDOM on {}", path.display()))?;
-    Ok(map)
+    platform::map_random(file, path)
 }
 
 impl DirectTable {
@@ -1539,10 +1469,11 @@ mod tests {
         use std::io::{Error, ErrorKind};
         // EINVAL/ENOTSUP are what a 4 KiB-logical-block device and a filesystem without
         // direct I/O return; those mean "use the buffered path from now on".
-        assert!(is_alignment_error(&Error::from_raw_os_error(libc::EINVAL)));
-        assert!(is_alignment_error(&Error::from_raw_os_error(libc::ENOTSUP)));
-        // A real I/O error must surface instead of being papered over.
-        assert!(!is_alignment_error(&Error::from_raw_os_error(libc::EIO)));
+        // Linux EINVAL is 22 and ENOTSUP is 95. EIO is 5. Those are the codes the
+        // direct reader treats as "use the buffered path" versus a real I/O error.
+        assert!(is_alignment_error(&Error::from_raw_os_error(22)));
+        assert!(is_alignment_error(&Error::from_raw_os_error(95)));
+        assert!(!is_alignment_error(&Error::from_raw_os_error(5)));
         assert!(!is_alignment_error(&Error::new(
             ErrorKind::UnexpectedEof,
             "short read"

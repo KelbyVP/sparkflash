@@ -2747,8 +2747,7 @@ impl StreamAssembler {
         if self.events.is_empty() {
             return Vec::new();
         }
-        let mut logprobs = (!self.logprobs.is_empty())
-            .then(|| json!({"content": std::mem::take(&mut self.logprobs)}));
+        let mut pending_logprobs = std::mem::take(&mut self.logprobs);
         let mut chunks: Vec<(Value, Option<Value>)> = Vec::new();
         for event in std::mem::take(&mut self.events) {
             let delta = match event {
@@ -2770,7 +2769,14 @@ impl StreamAssembler {
                     tool_call_delta(index, None, None, arguments_delta)
                 }
             };
-            chunks.push((delta, logprobs.take()));
+            let logprobs = (!pending_logprobs.is_empty())
+                .then(|| json!({"content": std::mem::take(&mut pending_logprobs)}));
+            chunks.push((delta, logprobs));
+        }
+        if chunks.is_empty() && !pending_logprobs.is_empty() {
+            // Every event was filtered out (a suppressed parallel call), so keep the logprob
+            // entries queued for the next emitted chunk or the terminal chunk.
+            self.logprobs = pending_logprobs;
         }
         chunks
     }
@@ -2875,6 +2881,7 @@ fn chat_stream_response(
             // logprob entry of the token it belongs to, so content deltas are held here until its
             // TokenLogprobs event arrives.
             let mut buffered = String::new();
+            let mut choice_finished = false;
             let mut assembler = StreamAssembler::default();
             let mut tool_parser = parse_tool_calls.then(tool_parser::ToolCallStreamParser::new);
             // A malformed or unterminated DSML block is terminal for the stream: the deltas already
@@ -3017,6 +3024,7 @@ fn chat_stream_response(
                         }
                     }
                     EngineEvent::Finished { finish_reason, usage, stats } => {
+                        choice_finished = true;
                         usage_parts.push(usage);
                         if choice_count == 1 {
                             metrics.record_request(&usage, &stats.kv_cache);
@@ -3190,6 +3198,10 @@ fn chat_stream_response(
                         yield Ok(sse_frame(&json!({
                             "error": {"message": message, "type": "server_error", "param": null, "code": code},
                         })));
+                        // The error frame is terminal: no finish chunk, later choices or usage
+                        // chunk follow it, and the trailing [DONE] still closes the SSE.
+                        terminal = true;
+                        break 'choices;
                     }
                 }
                 // Parser output for this event goes out before the next engine event. A choice
@@ -3247,6 +3259,28 @@ fn chat_stream_response(
                         }
                     }
                 }
+            }
+            if !terminal && !choice_finished {
+                let (message, code) = match parser_refusal.take() {
+                    Some(message) => (
+                        message,
+                        tool_parser::TOOL_STREAM_REFUSAL_CODE.to_owned(),
+                    ),
+                    None => (
+                        "engine stream ended without a finish event".to_owned(),
+                        "engine_stream_incomplete".to_owned(),
+                    ),
+                };
+                yield Ok(sse_frame(&json!({
+                    "error": {
+                        "message": message,
+                        "type": "server_error",
+                        "param": null,
+                        "code": code,
+                    },
+                })));
+                terminal = true;
+                break 'choices;
             }
         }
         // n > 1 aggregates the choices into the one usage block vLLM returns, and records the
@@ -3973,6 +4007,8 @@ fn completions_stream_response(
             Vec::with_capacity(request_count);
         let mut stats_parts: Vec<(DeepSeekSparkRequestStats, OpenAiUsageWithCache)> =
             Vec::with_capacity(request_count);
+        let mut completed = vec![false; request_count];
+        let mut terminal = false;
         while let Some((request_index, event)) = events.next().await {
             let (prompt_index, choice_index) = request_plan[request_index];
             let chunk_index = prompt_index * n + choice_index;
@@ -4041,6 +4077,7 @@ fn completions_stream_response(
                     usage: part_usage,
                     stats,
                 } => {
+                    completed[request_index] = true;
                     // The last text a logprobs request has (a token the engine did not logprob,
                     // or the echo prompt of an echo-without-generation stream) goes out once here.
                     if logprob_info.wants_sample() {
@@ -4093,8 +4130,23 @@ fn completions_stream_response(
                     yield Ok(sse_frame(&json!({
                         "error": {"message": message, "type": "server_error", "param": null, "code": code},
                     })));
+                    // The error frame is terminal: no finish chunk or terminal usage chunk
+                    // follows it, and the trailing [DONE] still closes the SSE.
+                    terminal = true;
+                    break;
                 }
             }
+        }
+        if !terminal && completed.iter().any(|done| !done) {
+            yield Ok(sse_frame(&json!({
+                "error": {
+                    "message": "engine stream ended without a finish event",
+                    "type": "server_error",
+                    "param": null,
+                    "code": "engine_stream_incomplete",
+                },
+            })));
+            terminal = true;
         }
         // n choices share a prompt, so the prompt side is counted once (from each prompt's choice
         // 0) and the completion side is summed over every sequence. The hit/miss extension keeps
@@ -4123,7 +4175,7 @@ fn completions_stream_response(
             metrics.record_request(&usage, &stats.kv_cache);
             metrics.record_request_stats(&stats);
         }
-        if include_usage {
+        if include_usage && !terminal {
             // vLLM emits one final usage chunk after every choice has finished, with the usage
             // summed over the batch. A batched stream also carries the aggregate extension stats
             // here; a single-sequence stream keeps the pre-task-40 usage-only chunk byte for byte.
@@ -7546,5 +7598,29 @@ mod tests {
         assert_eq!(resolve_sampling(Some(0.0), Some(0.7), true), (0.0, 1.0));
         assert_eq!(resolve_sampling(Some(1.0), Some(0.7), true), (1.0, 0.95));
         assert_eq!(resolve_sampling(Some(0.6), Some(0.7), false), (0.6, 0.7));
+    }
+
+    #[test]
+    fn drain_keeps_pending_logprobs_when_parallel_filter_skips_every_event() {
+        let mut assembler = StreamAssembler::default();
+        assembler.logprobs.push(json!({"token": "second"}));
+        assembler.push(vec![tool_parser::StreamToolEvent::CallStart {
+            index: 1,
+            name: "second".to_owned(),
+        }]);
+        let mut next_id = || "call_1".to_owned();
+        let chunks = assembler.drain(&mut next_id, false);
+        assert!(
+            chunks.is_empty(),
+            "the filtered call emits no chunk: {chunks:?}"
+        );
+        let pending = assembler
+            .take_logprobs()
+            .expect("pending logprobs stay queued when the drain emits no chunk");
+        assert_eq!(
+            pending["content"],
+            json!([{"token": "second"}]),
+            "the queued logprobs are preserved intact"
+        );
     }
 }

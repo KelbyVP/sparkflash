@@ -39,15 +39,15 @@
 //! `--dry-run` is exact and testable with no weights present. `execute` is the only
 //! entry point that opens a shard.
 
+use crate::platform;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use memmap2::{Advice, Mmap};
+use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -958,8 +958,7 @@ pub fn execute(plan: &PackPlan, options: &PackOptions) -> Result<PackReport> {
             .with_context(|| format!("open source shard {}", shard_path.display()))?;
         let map = unsafe { Mmap::map(&file) }
             .with_context(|| format!("mmap source shard {}", shard_path.display()))?;
-        map.advise(Advice::Sequential)
-            .with_context(|| format!("advise Sequential on {}", shard_path.display()))?;
+        platform::advise_sequential(&map, &shard_path)?;
         let source = SourceLayer {
             map,
             weight_offset: header.data_start + weight_info.data_offsets[0],
@@ -1097,18 +1096,7 @@ impl SourceLayer {
 /// only cost of a failure is that the kernel keeps the pages cached, and the caller drops
 /// the mapping immediately afterwards anyway.
 fn release_pages(map: &Mmap) {
-    if map.is_empty() {
-        return;
-    }
-    // SAFETY: the pointer and length come from the live mapping and MADV_DONTNEED only
-    // releases resident pages of an address range this process owns.
-    unsafe {
-        libc::madvise(
-            map.as_ptr().cast_mut().cast(),
-            map.len(),
-            libc::MADV_DONTNEED,
-        );
-    }
+    platform::release_pages(map);
 }
 
 fn validate_tensor(
@@ -1305,8 +1293,7 @@ pub fn verify(plan: &PackPlan, manifest: &PackManifest) -> Result<(usize, u64)> 
         let mut sampled = 0u64;
         for row in sample_rows(entry.rows) {
             let mut got = [0u8; ENGRAM_ROW_BYTES];
-            table
-                .read_exact_at(&mut got, row * ENGRAM_ROW_BYTES as u64)
+            platform::read_exact_at(&table, &mut got, row * ENGRAM_ROW_BYTES as u64)
                 .with_context(|| format!("read row {row} of {}", path.display()))?;
             let want = if row < real_rows {
                 let source_row = entry.row_start + row;
@@ -1388,14 +1375,8 @@ pub fn mem_available_bytes() -> Result<u64> {
             }
         }
     }
-    // Fallback for a kernel without /proc.
-    let pages = unsafe { libc::sysconf(libc::_SC_AVPHYS_PAGES) };
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    ensure!(
-        pages > 0 && page_size > 0,
-        "cannot determine available memory (sysconf returned {pages} pages of {page_size} bytes)"
-    );
-    Ok(pages as u64 * page_size as u64)
+    // Fallback for a kernel without /proc. Windows reports available physical memory.
+    platform::available_memory_bytes()
 }
 
 /// Lower-case hex rendering.

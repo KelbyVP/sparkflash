@@ -4825,3 +4825,277 @@ async fn logit_bias_and_min_p_are_validated_then_refused_typed() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body_json(&bytes)["error"]["param"], "logit_bias");
 }
+
+/// A mock engine whose stream either reports an error and then keeps going, or drops the
+/// terminal `Finished` event to simulate an abruptly closed engine stream.
+#[derive(Clone, Copy)]
+enum PrefixMode {
+    ErrorThenContinue,
+    DropFinish,
+}
+
+struct PrefixEngine {
+    mode: PrefixMode,
+    inner: MockEngine,
+}
+
+impl PrefixEngine {
+    fn new(mode: PrefixMode, inner: MockEngine) -> Self {
+        Self { mode, inner }
+    }
+}
+
+impl InferenceEngine for PrefixEngine {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+
+    fn generate(&self, request: EngineRequest) -> futures::stream::BoxStream<'static, EngineEvent> {
+        let mode = self.mode;
+        let mut inner = self.inner.generate(request);
+        Box::pin(async_stream::stream! {
+            match mode {
+                PrefixMode::ErrorThenContinue => {
+                    yield EngineEvent::ContentDelta("before".to_owned());
+                    yield EngineEvent::Error {
+                        message: "scheduler fault".to_owned(),
+                        code: "engine_fault".to_owned(),
+                    };
+                    while let Some(event) = inner.next().await {
+                        yield event;
+                    }
+                }
+                PrefixMode::DropFinish => {
+                    while let Some(event) = inner.next().await {
+                        if !matches!(event, EngineEvent::Finished { .. }) {
+                            yield event;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn cluster_stats(&self) -> ClusterStatsSnapshot {
+        self.inner.cluster_stats()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+fn app_with_arc(engine: Arc<dyn InferenceEngine>) -> Router {
+    router(AppState::new(engine).with_fixed_time(FIXED_TIME))
+}
+
+fn prefixed_app(mode: PrefixMode, content: &[&str]) -> Router {
+    let inner = MockEngine::new(MODEL)
+        .with_cluster_stats(ClusterStatsSnapshot::default())
+        .with_capabilities(Capabilities::ALL)
+        .content(content);
+    app_with_arc(Arc::new(PrefixEngine::new(mode, inner)))
+}
+
+#[tokio::test]
+async fn streaming_chat_mid_stream_error_terminates_the_response() {
+    let mut body = chat_body("hi");
+    body["stream"] = json!(true);
+    body["stream_options"] = json!({"include_usage": true});
+    let (status, _, bytes) = send(
+        prefixed_app(PrefixMode::ErrorThenContinue, &["after"]),
+        json_request("/v1/chat/completions", &body),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let text = String::from_utf8(bytes.clone()).expect("utf8");
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    let frames = sse_frames(&bytes);
+    let error = frames
+        .iter()
+        .find(|frame| frame.get("error").is_some())
+        .expect("the mid-stream error frame is emitted");
+    assert_eq!(error["error"]["type"], "server_error");
+    assert_eq!(error["error"]["message"], "scheduler fault");
+    assert_eq!(error["error"]["code"], "engine_fault");
+    assert_eq!(
+        streamed_content(&frames),
+        "before",
+        "events after the terminal error are dropped"
+    );
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["choices"][0]["finish_reason"].is_null()),
+        "an errored stream has no finish chunk: {frames:?}"
+    );
+    assert!(
+        !frames.iter().any(|frame| frame["usage"].is_object()),
+        "an errored stream has no terminal usage chunk: {frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn streaming_chat_stream_without_finish_emits_an_explicit_error() {
+    let mut body = chat_body("hi");
+    body["stream"] = json!(true);
+    let (status, _, bytes) = send(
+        prefixed_app(PrefixMode::DropFinish, &["only"]),
+        json_request("/v1/chat/completions", &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(bytes.clone()).expect("utf8");
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    let frames = sse_frames(&bytes);
+    let error = frames
+        .iter()
+        .find(|frame| frame.get("error").is_some())
+        .expect("an abruptly closed stream reports an explicit error");
+    assert_eq!(error["error"]["type"], "server_error");
+    assert_eq!(error["error"]["code"], "engine_stream_incomplete");
+    assert_eq!(
+        error["error"]["message"],
+        "engine stream ended without a finish event"
+    );
+    assert_eq!(streamed_content(&frames), "only");
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["choices"][0]["finish_reason"].is_null()),
+        "an incomplete stream has no finish chunk: {frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn streaming_completions_mid_stream_error_terminates_the_response() {
+    let body = json!({
+        "model": MODEL,
+        "prompt": "hi",
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    let (status, _, bytes) = send(
+        prefixed_app(PrefixMode::ErrorThenContinue, &["after"]),
+        json_request("/v1/completions", &body),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let text = String::from_utf8(bytes.clone()).expect("utf8");
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    let frames = sse_frames(&bytes);
+    let error = frames
+        .iter()
+        .find(|frame| frame.get("error").is_some())
+        .expect("the mid-stream error frame is emitted");
+    assert_eq!(error["error"]["code"], "engine_fault");
+    assert!(
+        frames.iter().all(|frame| {
+            frame["choices"].as_array().is_none_or(|choices| {
+                choices
+                    .iter()
+                    .all(|choice| choice["finish_reason"].is_null())
+            })
+        }),
+        "an errored stream has no finish chunk: {frames:?}"
+    );
+    assert!(
+        !frames.iter().any(|frame| frame["usage"].is_object()),
+        "an errored stream has no terminal usage chunk: {frames:?}"
+    );
+    let texts: Vec<&str> = frames
+        .iter()
+        .filter_map(|frame| frame["choices"][0]["text"].as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        ["before"],
+        "events after the terminal error are dropped"
+    );
+}
+
+#[tokio::test]
+async fn streaming_completions_stream_without_finish_emits_an_explicit_error() {
+    let body = json!({
+        "model": MODEL,
+        "prompt": "hi",
+        "stream": true,
+    });
+    let (status, _, bytes) = send(
+        prefixed_app(PrefixMode::DropFinish, &["only"]),
+        json_request("/v1/completions", &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(bytes.clone()).expect("utf8");
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    let frames = sse_frames(&bytes);
+    let error = frames
+        .iter()
+        .find(|frame| frame.get("error").is_some())
+        .expect("an abruptly closed stream reports an explicit error");
+    assert_eq!(error["error"]["code"], "engine_stream_incomplete");
+    assert_eq!(
+        error["error"]["message"],
+        "engine stream ended without a finish event"
+    );
+    assert!(
+        frames.iter().all(|frame| {
+            frame["choices"].as_array().is_none_or(|choices| {
+                choices
+                    .iter()
+                    .all(|choice| choice["finish_reason"].is_null())
+            })
+        }),
+        "an incomplete stream has no finish chunk: {frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn streaming_parallel_tool_calls_false_keeps_every_logprob() {
+    let answer = two_call_dsml();
+    let pieces = chunked(&answer, 7);
+    let mut body = tools_body(true);
+    body["parallel_tool_calls"] = json!(false);
+    body["logprobs"] = json!(true);
+    body["top_logprobs"] = json!(0);
+    let (status, _, bytes) = send(
+        app_with(logprob_dsml_engine(&pieces)),
+        json_request("/v1/chat/completions", &body),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let frames = sse_frames(&bytes);
+    let calls = assemble_streamed_calls(&frames);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "first");
+    let mut scored = Vec::new();
+    for frame in &frames {
+        for entry in frame["choices"][0]["logprobs"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            scored.push(entry["token"].as_str().expect("token").to_owned());
+        }
+    }
+    assert_eq!(
+        scored, pieces,
+        "suppressing the second call must not drop any token's logprob"
+    );
+}

@@ -288,6 +288,52 @@ async fn a_chat_turn_prefills_only_the_text_it_added() {
     assert_eq!(cold_answer.text, second.text);
 }
 
+/// A prompt-logprob request is refused before any prefill. The refusal must not throw away the
+/// sequence the worker is holding: the request never forwarded a token, so the next turn still
+/// continues from the prefix the previous answer left behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_prompt_logprob_request_keeps_the_held_prefix() {
+    let recorder = Arc::new(Recorder::default());
+    let driver = host_driver(Arc::clone(&recorder));
+    let prompt = vec![5u32, 6, 7];
+    let first = answer(&driver, request("a", prompt.clone(), 4)).await;
+    let reply = emitted(&first.text);
+    let mut follow = prompt.clone();
+    follow.extend_from_slice(&reply);
+    follow.push(9);
+    let held = prompt.len() + reply.len();
+
+    let mut refused = request("logprobs", follow.clone(), 1);
+    refused.logprobs.prompt = Some(sparkflash_api::engine::LogprobSelection::Top(1));
+    let mut events = driver.generate(refused);
+    let mut saw_error = false;
+    while let Some(event) = events.next().await {
+        if let EngineEvent::Error { message, .. } = event {
+            assert!(
+                message.contains("prompt logits"),
+                "the refusal must name the missing prompt logits, got {message}"
+            );
+            saw_error = true;
+        }
+    }
+    assert!(
+        saw_error,
+        "a prompt-logprob request is refused by the host backend"
+    );
+
+    let third = answer(&driver, request("c", follow, 2)).await;
+    assert_eq!(
+        third.cached, held,
+        "refusing prompt logprobs dropped the prefix the worker already held"
+    );
+    assert_eq!(
+        recorder.prefills().len(),
+        2,
+        "the refused request must not prefill, and the next turn forwards only its suffix"
+    );
+    assert_eq!(recorder.prefills()[1].len(), third.usage_miss);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_prompt_that_does_not_extend_the_held_tokens_starts_a_fresh_sequence() {
     let recorder = Arc::new(Recorder::default());

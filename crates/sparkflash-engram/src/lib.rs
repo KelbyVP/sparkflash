@@ -43,6 +43,8 @@
 //! are checked against Python-generated golden vectors, and the store is exercised against
 //! synthetic tables and temp files.
 
+mod platform;
+
 pub mod cache;
 pub mod compress;
 pub mod hash;

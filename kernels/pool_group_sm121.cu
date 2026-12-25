@@ -118,18 +118,29 @@ extern "C" __global__ void k_norm_f32_to_bf16(
   }
 }
 
-// E8M0 ceiling scale code for a positive normal product (quant.rs:435-454).
+// E8M0 ceiling scale code for a positive product (quant.rs e8m0_encode_ceil): NaN returns the
+// reserved code 255, non-positive values return 0, +Inf saturates to 254 and subnormals are
+// ceiled from their highest set mantissa bit.
 __device__ __forceinline__ uint8_t spark_pool_e8m0_encode_ceil(float value) {
+  if (isnan(value)) {
+    return 255u;
+  }
   if (!(value > 0.0f)) {
     return 0u;
   }
   const uint32_t bits = spark_float_bits(value);
-  const uint32_t field = (bits >> 23) & 0xFFu;
-  if (field == 0xFFu) {
-    return 255u;
-  }
+  const int32_t field = static_cast<int32_t>((bits >> 23) & 0xFFu);
   const uint32_t mantissa = bits & 0x007FFFFFu;
-  int32_t exponent = static_cast<int32_t>(field) - 127 + (mantissa != 0u ? 1 : 0);
+  int32_t exponent;
+  if (field == 0) {
+    int32_t highest = 0;
+    for (uint32_t remaining = mantissa >> 1u; remaining != 0u; remaining >>= 1u) {
+      ++highest;
+    }
+    exponent = -149 + highest + ((mantissa & (mantissa - 1u)) != 0u ? 1 : 0);
+  } else {
+    exponent = field - 127 + (mantissa != 0u ? 1 : 0);
+  }
   int32_t code = exponent + 127;
   if (code < 0) {
     code = 0;
@@ -163,7 +174,9 @@ extern "C" __global__ void fp4_round_trip_bf16_to_f32(
   const float scale = spark_ue8m0_decode(code);
   for (uint32_t i = 0u; i < 32u; ++i) {
     const float v = __bfloat162float(src[base + i]);
-    const float scaled = fminf(fmaxf(__fdiv_rn(v, scale), -6.0f), 6.0f);
+    const float quotient = __fdiv_rn(v, scale);
+    const float scaled =
+        isnan(quotient) ? quotient : fminf(fmaxf(quotient, -6.0f), 6.0f);
     const uint8_t nibble = spark_fp4_e2m1_encode_fallback(scaled);
     dst[base + i] = __fmul_rn(spark_fp4_e2m1_decode(nibble), scale);
   }

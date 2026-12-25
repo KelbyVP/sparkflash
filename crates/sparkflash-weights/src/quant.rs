@@ -887,16 +887,19 @@ pub fn quantize_activation_fp8_tiles(
             tile,
         });
     }
+    let max_finite_tile_scale = f32::from_bits((f32::MAX / FP8_E4M3_MAX).to_bits() - 1);
     let mut codes = Vec::with_capacity(values.len());
     let mut scales = Vec::with_capacity(values.len() / tile);
     for block in values.chunks(tile) {
         let amax = block
             .iter()
             .fold(0.0f32, |amax, value| amax.max(value.abs()));
-        let scale = amax / FP8_E4M3_MAX;
+        let scale = (amax / FP8_E4M3_MAX).min(max_finite_tile_scale);
         scales.push(scale);
         for &value in block {
-            codes.push(if scale == 0.0 {
+            codes.push(if value.is_nan() {
+                E4M3_NAN
+            } else if scale == 0.0 {
                 0
             } else {
                 e4m3_encode_bits((value / scale).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX))
@@ -1255,7 +1258,7 @@ mod tests {
                     }
                 }
                 if fill == 2 {
-                    // One whole block of NaNs (scale becomes NaN), one of infinities, one of zeros.
+                    // One whole block of NaNs, one of infinities, one of zeros.
                     for (index, value) in values.iter_mut().enumerate() {
                         *value = match (index / 32) % 3 {
                             0 => f32::from_bits(0x7fc0_0001),
@@ -1281,5 +1284,81 @@ mod tests {
         }
         let error = quantize_activation_fp8_narrowed(&[1.0; 33]).expect_err("refused");
         assert!(matches!(error, QuantError::BlockSize { elements: 33 }));
+    }
+
+    /// Non-finite reference helpers: `e8m0_encode_ceil` saturates +Inf to code 254 (2^127) and
+    /// returns the reserved NaN scale only for a NaN input, while `f4e2m1_encode` maps NaN to its
+    /// positive maximum code 0x7 and keeps the sign for infinities.
+    #[test]
+    fn non_finite_reference_helpers_match_the_cuda_helpers() {
+        assert_eq!(e8m0_encode_ceil(f32::INFINITY), 254);
+        assert_eq!(e8m0_encode_ceil(f32::NEG_INFINITY), 0);
+        assert_eq!(e8m0_encode_ceil(f32::NAN), 255);
+        assert_eq!(e8m0_encode_ceil(f32::from_bits(0xffc0_1234)), 255);
+        assert_eq!(e8m0_encode_ceil(0.0), 0);
+        assert_eq!(e8m0_encode_ceil(-1.0), 0);
+        assert_eq!(e8m0_encode_ceil(f32::MAX), 254);
+        assert_eq!(e8m0_encode_ceil(f32::from_bits(0x0020_0000)), 0);
+        assert_eq!(e8m0_encode_ceil(f32::from_bits(0x0040_0000)), 0);
+        assert_eq!(e8m0_encode_ceil(f32::from_bits(0x0060_0000)), 1);
+        assert_eq!(e8m0_encode_ceil(f32::from_bits(0x007F_FFFF)), 1);
+        assert_eq!(f4e2m1_encode(f32::NAN), 0x7);
+        assert_eq!(f4e2m1_encode(f32::from_bits(0xffc0_1234)), 0x7);
+        assert_eq!(f4e2m1_encode(f32::INFINITY), 0x7);
+        assert_eq!(f4e2m1_encode(f32::NEG_INFINITY), 0xF);
+    }
+
+    /// The block and tile activation quantisers stay total over non-finite f32 values to match the
+    /// SM121 CUDA codecs (`m4_quant.rs`): NaN encodes as canonical E4M3 `0x7F` / E2M1 `0x7` without
+    /// aborting the forward pass, while +/-Inf saturates to finite scales and finite maximum codes.
+    #[test]
+    fn non_finite_activations_stay_total_and_saturate_infinite_tiles_cleanly() {
+        let mut fp4_nan = [0.0f32; SCALE_BLOCK];
+        fp4_nan[0] = f32::NAN;
+        fp4_nan[1] = f32::from_bits(0xffc0_1234);
+        let q4_nan = quantize_activation_fp4(&fp4_nan).expect("fp4 stays total on NaN");
+        assert_eq!(q4_nan.packed()[0] & 0x0F, 0x7);
+        assert_eq!(q4_nan.packed()[0] >> 4, 0x7);
+        assert_eq!(q4_nan.packed()[1], 0x00);
+
+        let mut fp4_inf = [0.0f32; SCALE_BLOCK];
+        fp4_inf[0] = f32::INFINITY;
+        fp4_inf[1] = f32::NEG_INFINITY;
+        let q4_inf = quantize_activation_fp4(&fp4_inf).expect("fp4 saturates infinity");
+        assert_eq!(q4_inf.scales(), &[254]);
+        assert_eq!(q4_inf.packed()[0] & 0x0F, 0x7);
+        assert_eq!(q4_inf.packed()[0] >> 4, 0xF);
+        assert_eq!(q4_inf.packed()[1], 0x00);
+
+        let mut infinite_tile = [1.0f32; 128];
+        infinite_tile[0] = f32::INFINITY;
+        infinite_tile[1] = f32::NEG_INFINITY;
+        infinite_tile[2] = 0.0;
+        let (codes, scales) =
+            quantize_activation_fp8_tiles(&infinite_tile, 128).expect("infinite tile saturates");
+        assert!(
+            scales.iter().all(|scale| scale.is_finite() && *scale > 0.0),
+            "infinite tile scale must stay finite: {scales:?}"
+        );
+        assert_eq!(codes[0], 0x7E);
+        assert_eq!(codes[1], 0xFE);
+        assert!(
+            codes.iter().all(|code| *code != 0x7F && *code != 0xFF),
+            "infinite tile must not emit NaN codes: {codes:02x?}"
+        );
+        let dequantized =
+            dequantized_activation_fp8_tiles(&infinite_tile, 128).expect("dequantize infinite");
+        assert!(
+            dequantized.iter().all(|v| v.is_finite()),
+            "dequantized saturated tile must stay finite: {dequantized:?}"
+        );
+
+        let mut nan_tile = [0.0f32; 128];
+        nan_tile[5] = f32::NAN;
+        let (nan_codes, nan_scales) =
+            quantize_activation_fp8_tiles(&nan_tile, 128).expect("nan tile stays total");
+        assert_eq!(nan_scales, vec![0.0]);
+        assert_eq!(nan_codes[5], 0x7F);
+        assert_eq!(nan_codes[0], 0x00);
     }
 }

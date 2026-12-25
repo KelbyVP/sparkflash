@@ -274,18 +274,67 @@ pub const DIRECT_IO_ALIGN: usize = 4096;
 
 /// Opens a file with `O_DIRECT` if supported by the filesystem, returning `(file, is_direct)`.
 fn open_for_direct_read(path: &Path, want_direct: bool) -> Result<(std::fs::File, bool), String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    if want_direct
-        && let Ok(file) = std::fs::OpenOptions::new()
+    #[cfg(not(unix))]
+    let _ = want_direct;
+    #[cfg(unix)]
+    if want_direct {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(file) = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECT)
             .open(path)
-    {
-        return Ok((file, true));
+        {
+            return Ok((file, true));
+        }
     }
     let file =
         std::fs::File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
     Ok((file, false))
+}
+
+/// Reads `buf.len()` bytes at `offset`.
+///
+/// Unix `pread` leaves the cursor where it was. Windows `seek_read` moves the
+/// shared cursor to the end of the transfer.
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        FileExt::read_exact_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::io::ErrorKind;
+        use std::os::windows::fs::FileExt;
+        let mut buf = buf;
+        let mut offset = offset;
+        while !buf.is_empty() {
+            if offset > i64::MAX as u64 {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "file offset does not fit in a signed 64-bit position",
+                ));
+            }
+            match FileExt::seek_read(file, buf, offset) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(read) => {
+                    let read = u64::try_from(read).expect("a read length fits in u64");
+                    buf = &mut buf[read as usize..];
+                    offset = offset.checked_add(read).ok_or_else(|| {
+                        std::io::Error::new(ErrorKind::InvalidInput, "file offset overflow")
+                    })?;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Reads `dst.len()` bytes starting at `file_offset` from `path` directly into `dst` using a
@@ -307,7 +356,6 @@ pub fn read_file_parallel_into_slice(
     concurrency: usize,
     use_odirect: bool,
 ) -> Result<DirectReadReport, String> {
-    use std::os::unix::fs::FileExt;
     let total_len = dst.len();
     let chunk_bytes = chunk_bytes.max(DIRECT_IO_ALIGN);
     let chunk_bytes = (chunk_bytes / DIRECT_IO_ALIGN) * DIRECT_IO_ALIGN;
@@ -358,18 +406,18 @@ pub fn read_file_parallel_into_slice(
                         && slice.len().is_multiple_of(DIRECT_IO_ALIGN)
                         && ptr_addr.is_multiple_of(DIRECT_IO_ALIGN);
                     let result = if opened_direct && aligned {
-                        match direct_file.read_exact_at(slice, at) {
+                        match read_exact_at(&direct_file, slice, at) {
                             Ok(()) => Ok(()),
                             Err(_) => {
                                 direct_used.store(false, Ordering::Relaxed);
-                                buffered_file.read_exact_at(slice, at)
+                                read_exact_at(&buffered_file, slice, at)
                             }
                         }
                     } else {
                         if slice.len() == chunk_bytes {
                             direct_used.store(false, Ordering::Relaxed);
                         }
-                        buffered_file.read_exact_at(slice, at)
+                        read_exact_at(&buffered_file, slice, at)
                     };
                     if let Err(error) = result {
                         let mut guard = first_error.lock().unwrap_or_else(|p| p.into_inner());
@@ -2749,6 +2797,8 @@ impl Cuda {
                     )
                 })?
         };
+        // Sequential advice is a Linux madvise hint. Windows has no equivalent on this mapping.
+        #[cfg(unix)]
         let _ = mmap.advise(memmap2::Advice::Sequential);
         let host = mmap.as_ptr() as *mut c_void;
         let register_len = len.next_multiple_of(DIRECT_IO_ALIGN);

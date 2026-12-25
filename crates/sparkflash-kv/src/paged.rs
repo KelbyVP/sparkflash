@@ -31,12 +31,15 @@
 //! # Policies (fixed here so the tests can be checked against the intent)
 //!
 //! * Allocation pops the free list LIFO; a freed page is pushed to the back.
-//! * A complete block whose hash is already cached is *shared*: the append releases the page it just
-//!   built and points its table at the cached page, incrementing that block's reference count.
+//! * A complete block whose prefix chain is already cached is *shared*: the append releases the page
+//!   it just built and points its table at the cached page, incrementing that block's reference count.
+//!   The chain mixes the parent block's key into the token hash, so a later block is shared only when
+//!   every block in front of it matched too. The same 64 tokens behind a different prefix miss, and
+//!   one sequence that repeats a block keeps a page for each copy.
 //! * When the last table reference to a complete block drops, the page goes to the front of the free
-//!   list but keeps its block hash while it waits there: a later sequence with the same block
+//!   list but keeps its chain key while it waits there: a later sequence with the same prefix
 //!   reuses the data instead of recomputing it. Allocating that page for a different block drops the
-//!   hash first (that drop is the eviction this module counts).
+//!   key first (that drop is the eviction this module counts).
 //! * Only complete 64-token blocks are shared; a partial block's hash would change as it fills.
 //!
 //! # What is refused
@@ -58,6 +61,29 @@ use std::collections::{HashMap, VecDeque};
 use crate::config::KV_PAGE_TOKENS;
 use crate::layout::PageId;
 use crate::radix::block_hash;
+
+/// Lookup key of one complete block.
+///
+/// `parent` is 0 for the first block and the previous block's key after that. A key made from
+/// the token ids alone would share a block that was filled under a different prefix, and it
+/// would point both copies of a repeated block at one page.
+fn prefix_block_key(parent: u64, block: &[u32]) -> u64 {
+    parent
+        .wrapping_mul(0x0000_0100_0000_01b3)
+        .wrapping_add(0xcbf2_9ce4_8422_2325)
+        ^ block_hash(block)
+}
+
+/// The chain key of the last complete block in `tokens`.
+fn prefix_chain_key(tokens: &[u32]) -> u64 {
+    let mut parent = 0u64;
+    let complete = tokens.len() / KV_PAGE_TOKENS;
+    for block in 0..complete {
+        let start = block * KV_PAGE_TOKENS;
+        parent = prefix_block_key(parent, &tokens[start..start + KV_PAGE_TOKENS]);
+    }
+    parent
+}
 
 /// A sequence handle in the serving front end. Opaque here: any u64 works.
 pub type SeqId = u64;
@@ -197,6 +223,40 @@ struct CachedBlock {
     refs: u32,
 }
 
+/// What dropping one table reference to a page did to the free list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetireOutcome {
+    /// The last reference dropped: the page returned to the free list and its complete block stayed
+    /// cached for a later prefix hit.
+    FreedCached,
+    /// The page was a partial block: it returned to the free list without a cached block.
+    FreedUncached,
+    /// Another sequence still references the page: the reference count dropped but the page stayed
+    /// in use, so nothing was returned to the free list.
+    Retained,
+}
+
+/// Undo entry for one mutation made by a (possibly refused) multi-block append.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppendUndo {
+    /// The allocation popped this page from the front of the free list.
+    PopFreeFront(PageId),
+    /// A retired page was pushed to the back of the free list.
+    PushFreeBack(PageId),
+    /// A cached hit removed this page from the free list at this index.
+    RemoveFreeAt(usize, PageId),
+    /// Allocating the page evicted this cached entry.
+    EvictCached(u64, CachedBlock),
+    /// The completed block inserted this new cached entry.
+    InsertCached(u64),
+    /// Sharing a cached block incremented its reference count.
+    IncrementRefs(u64),
+    /// Opening a block for a preempted sequence popped this tail slot.
+    PopTail(u32),
+    /// Completing an already-existing partial block replaced its table entry with a cached page.
+    RestoreTablePage(usize, PageId),
+}
+
 /// What an append did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AppendReport {
@@ -332,15 +392,30 @@ impl PagedKvCache {
     }
 
     /// Appends `tokens` to the sequence, allocating a page for every block the append opens and
-    /// sharing a complete block whose hash is already cached.
+    /// sharing a complete block whose prefix chain is already cached.
+    ///
+    /// A refused append is atomic: a capacity or tail refusal on a later block returns every page,
+    /// refcount and tail slot the earlier tokens of the same call took, and leaves the sequence's
+    /// tokens, table and state unchanged.
     ///
     /// # Errors
     /// An unknown sequence, or no page to allocate (a new block needs one before it can be hashed).
     pub fn append(&mut self, id: SeqId, tokens: &[u32]) -> Result<AppendReport, PagingError> {
-        if !self.sequences.contains_key(&id) {
+        let Some(original) = self.sequences.get(&id) else {
             return Err(PagingError::UnknownSequence(id));
+        };
+        if tokens.is_empty() {
+            return Ok(AppendReport::default());
         }
+        let original_tokens = original.tokens.len();
+        let original_pages = original.table.pages.len();
+        let original_tail = original.tail;
+        let original_state = original.state;
+        let original_hits = self.prefix_hits;
+        let original_evictions = self.evictions;
+        let mut undo: Vec<AppendUndo> = Vec::new();
         let mut report = AppendReport::default();
+        let mut failure: Option<PagingError> = None;
         for &token in tokens {
             let needs_page = self.sequences[&id]
                 .tokens
@@ -348,22 +423,47 @@ impl PagedKvCache {
                 .is_multiple_of(KV_PAGE_TOKENS);
             if needs_page {
                 // A preempted sequence gave its tail slot back; recomputing it needs a new one.
-                // Take the tail first and return it if the page allocation fails, so neither the
-                // free list nor the tail pool can lose an entry to a refused append.
+                // Take the tail first and record the pop so a later refusal returns it.
                 let tail = if self.sequences[&id].tail.is_none() {
-                    Some(self.free_tails.pop().ok_or(PagingError::TailCapacity)?)
+                    match self.free_tails.pop() {
+                        Some(tail) => {
+                            undo.push(AppendUndo::PopTail(tail));
+                            Some(tail)
+                        }
+                        None => {
+                            failure = Some(PagingError::TailCapacity);
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
-                let page = match self.allocate_page() {
-                    Ok(page) => page,
-                    Err(error) => {
-                        if let Some(tail) = tail {
-                            self.free_tails.push(tail);
-                        }
-                        return Err(error);
+                if failure.is_some() {
+                    break;
+                }
+                let page = match self.free.pop_front() {
+                    Some(page) => {
+                        undo.push(AppendUndo::PopFreeFront(page));
+                        page
+                    }
+                    None => {
+                        failure = Some(PagingError::Capacity {
+                            pages: self.geometry.pages(),
+                        });
+                        break;
                     }
                 };
+                if let Some(stale) = self
+                    .cached
+                    .iter()
+                    .find(|(_, entry)| entry.page == page)
+                    .map(|(key, entry)| (*key, *entry))
+                {
+                    let (key, entry) = stale;
+                    self.cached.remove(&key);
+                    self.evictions += 1;
+                    undo.push(AppendUndo::EvictCached(key, entry));
+                }
                 report.allocated += 1;
                 let state = self.sequences.get_mut(&id).expect("checked above");
                 state.table.pages.push(page);
@@ -378,7 +478,7 @@ impl PagedKvCache {
                 let len = state.tokens.len();
                 (len.is_multiple_of(KV_PAGE_TOKENS)).then(|| {
                     let block = len / KV_PAGE_TOKENS - 1;
-                    let key = block_hash(&state.tokens[block * KV_PAGE_TOKENS..len]);
+                    let key = prefix_chain_key(&state.tokens);
                     (block, key)
                 })
             };
@@ -389,26 +489,89 @@ impl PagedKvCache {
                         // The block just built duplicates a cached one: give our page back and
                         // point the table at the cached page. A cached page whose last reference
                         // dropped is waiting on the free list, so take it off first.
-                        self.retire_page(own);
-                        self.detach_free(hit.page);
+                        self.free.push_back(own);
+                        undo.push(AppendUndo::PushFreeBack(own));
+                        if let Some(index) = self
+                            .free
+                            .iter()
+                            .position(|candidate| *candidate == hit.page)
+                        {
+                            self.free.remove(index);
+                            undo.push(AppendUndo::RemoveFreeAt(index, hit.page));
+                        }
                         let state = self.sequences.get_mut(&id).expect("checked above");
+                        if block < original_pages {
+                            undo.push(AppendUndo::RestoreTablePage(
+                                block,
+                                state.table.pages[block],
+                            ));
+                        }
                         state.table.pages[block] = hit.page;
                         let entry = self.cached.get_mut(&key).expect("hit");
                         entry.refs += 1;
+                        undo.push(AppendUndo::IncrementRefs(key));
                         self.prefix_hits += 1;
                         report.shared += 1;
                     }
                     Some(_) => {
-                        self.detach_free(own);
+                        if let Some(index) =
+                            self.free.iter().position(|candidate| *candidate == own)
+                        {
+                            self.free.remove(index);
+                            undo.push(AppendUndo::RemoveFreeAt(index, own));
+                        }
                         let entry = self.cached.get_mut(&key).expect("hit");
                         entry.refs += 1;
+                        undo.push(AppendUndo::IncrementRefs(key));
                     }
                     None => {
                         self.cached.insert(key, CachedBlock { page: own, refs: 1 });
+                        undo.push(AppendUndo::InsertCached(key));
                     }
                 }
             }
             report.tokens += 1;
+        }
+        if let Some(error) = failure {
+            for action in undo.into_iter().rev() {
+                match action {
+                    AppendUndo::PopFreeFront(page) => {
+                        self.free.push_front(page);
+                    }
+                    AppendUndo::PushFreeBack(page) => {
+                        let popped = self.free.pop_back();
+                        debug_assert_eq!(popped, Some(page));
+                    }
+                    AppendUndo::RemoveFreeAt(index, page) => {
+                        self.free.insert(index, page);
+                    }
+                    AppendUndo::EvictCached(key, entry) => {
+                        self.cached.insert(key, entry);
+                    }
+                    AppendUndo::InsertCached(key) => {
+                        self.cached.remove(&key);
+                    }
+                    AppendUndo::IncrementRefs(key) => {
+                        let entry = self.cached.get_mut(&key).expect("shared entry");
+                        entry.refs -= 1;
+                    }
+                    AppendUndo::PopTail(tail) => {
+                        self.free_tails.push(tail);
+                    }
+                    AppendUndo::RestoreTablePage(block, page) => {
+                        let state = self.sequences.get_mut(&id).expect("checked above");
+                        state.table.pages[block] = page;
+                    }
+                }
+            }
+            let state = self.sequences.get_mut(&id).expect("checked above");
+            state.tokens.truncate(original_tokens);
+            state.table.pages.truncate(original_pages);
+            state.tail = original_tail;
+            state.state = original_state;
+            self.prefix_hits = original_hits;
+            self.evictions = original_evictions;
+            return Err(error);
         }
         Ok(report)
     }
@@ -472,7 +635,8 @@ impl PagedKvCache {
             if from.state != SequenceState::Running {
                 return Err(PagingError::BadFork("the donor is preempted"));
             }
-            if from.tokens.len() < blocks * KV_PAGE_TOKENS {
+            let complete = from.tokens.len() / KV_PAGE_TOKENS;
+            if blocks > complete || blocks > from.table.pages.len() {
                 return Err(PagingError::BadFork(
                     "the donor is shorter than the requested prefix",
                 ));
@@ -482,13 +646,35 @@ impl PagedKvCache {
                 from.tokens[..blocks * KV_PAGE_TOKENS].to_vec(),
             )
         };
-        let tail = self.free_tails.pop().ok_or(PagingError::TailCapacity)?;
+        // Validate every chain key and every page before touching a tail slot or a reference count,
+        // and check for an overflowing reference count here so a refused fork leaves no partial
+        // state behind.
+        let mut keys = Vec::with_capacity(blocks);
+        let mut parent = 0u64;
         for (block, page) in pages.iter().enumerate() {
-            let key = block_hash(&tokens[block * KV_PAGE_TOKENS..(block + 1) * KV_PAGE_TOKENS]);
+            let start = block * KV_PAGE_TOKENS;
+            let key = prefix_block_key(parent, &tokens[start..start + KV_PAGE_TOKENS]);
+            parent = key;
             let entry = self
                 .cached
-                .get_mut(&key)
+                .get(&key)
                 .ok_or(PagingError::BadFork("a shared block is not cached"))?;
+            if entry.page != *page {
+                return Err(PagingError::BadFork(
+                    "a shared block does not match its cached page",
+                ));
+            }
+            entry.refs.checked_add(1).ok_or_else(|| {
+                PagingError::Invariant("shared block reference overflow".to_owned())
+            })?;
+            keys.push(key);
+        }
+        if self.free_tails.is_empty() {
+            return Err(PagingError::TailCapacity);
+        }
+        let tail = self.free_tails.pop().expect("checked above");
+        for (key, page) in keys.iter().zip(pages.iter()) {
+            let entry = self.cached.get_mut(key).expect("validated above");
             debug_assert_eq!(entry.page, *page);
             entry.refs += 1;
         }
@@ -536,9 +722,15 @@ impl PagedKvCache {
             state.table.pages.split_off(keep)
         };
         for page in dropped {
-            report.freed_pages += 1;
-            if self.retire_page(page) {
-                report.retained_blocks += 1;
+            match self.retire_page(page) {
+                RetireOutcome::FreedCached => {
+                    report.freed_pages += 1;
+                    report.retained_blocks += 1;
+                }
+                RetireOutcome::FreedUncached => {
+                    report.freed_pages += 1;
+                }
+                RetireOutcome::Retained => {}
             }
         }
         Ok(report)
@@ -772,44 +964,9 @@ impl PagedKvCache {
         Ok(())
     }
 
-    /// Takes the oldest free page, dropping the block it used to cache.
-    fn allocate_page(&mut self) -> Result<PageId, PagingError> {
-        let page = self.free.pop_front().ok_or(PagingError::Capacity {
-            pages: self.geometry.pages(),
-        })?;
-        if self.forget_block(page) {
-            self.evictions += 1;
-        }
-        Ok(page)
-    }
-
-    /// Removes a cached block from the map when its page is going to be reused. Returns whether a
-    /// block was dropped.
-    fn forget_block(&mut self, page: PageId) -> bool {
-        let stale = self
-            .cached
-            .iter()
-            .find(|(_, entry)| entry.page == page)
-            .map(|(key, _)| *key);
-        if let Some(key) = stale {
-            self.cached.remove(&key);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Takes a page off the free list (a cached block is becoming referenced again).
-    fn detach_free(&mut self, page: PageId) {
-        if let Some(index) = self.free.iter().position(|candidate| *candidate == page) {
-            self.free.remove(index);
-        }
-    }
-
-    /// Drops one table reference to `page`. Returns whether a complete block's hash survived (the
-    /// page went to the free list with its data still addressable by its hash) rather than the page
-    /// being an uncached partial block.
-    fn retire_page(&mut self, page: PageId) -> bool {
+    /// Drops one table reference to `page`, reporting whether the page returned to the free list
+    /// and whether a complete block's cached hash survived.
+    fn retire_page(&mut self, page: PageId) -> RetireOutcome {
         let key = self
             .cached
             .iter()
@@ -820,20 +977,27 @@ impl PagedKvCache {
             entry.refs = entry.refs.saturating_sub(1);
             if entry.refs == 0 {
                 self.free.push_back(page);
+                return RetireOutcome::FreedCached;
             }
-            return true;
+            return RetireOutcome::Retained;
         }
         self.free.push_back(page);
-        false
+        RetireOutcome::FreedUncached
     }
 
     /// Releases a sequence's pages and tail slot.
     fn release(&mut self, state: &PagedSequence) -> FreeReport {
         let mut report = FreeReport::default();
         for page in &state.table.pages {
-            report.freed_pages += 1;
-            if self.retire_page(*page) {
-                report.retained_blocks += 1;
+            match self.retire_page(*page) {
+                RetireOutcome::FreedCached => {
+                    report.freed_pages += 1;
+                    report.retained_blocks += 1;
+                }
+                RetireOutcome::FreedUncached => {
+                    report.freed_pages += 1;
+                }
+                RetireOutcome::Retained => {}
             }
         }
         if let Some(tail) = state.tail {
@@ -925,6 +1089,66 @@ mod tests {
     }
 
     #[test]
+    fn a_later_block_match_must_not_count_as_a_leading_prefix() {
+        let mut cache = PagedKvCache::new(PagedGeometry::new(8, 4).expect("geometry"));
+        cache.add_sequence(1).expect("add");
+        let mut first = vec![1u32; KV_PAGE_TOKENS];
+        first.extend(std::iter::repeat_n(2u32, KV_PAGE_TOKENS));
+        assert_eq!(cache.append(1, &first).expect("append A").shared, 0);
+        cache.free_sequence(1).expect("free A");
+        cache.add_sequence(2).expect("add B");
+        let mut second = vec![9u32; KV_PAGE_TOKENS];
+        second.extend(std::iter::repeat_n(2u32, KV_PAGE_TOKENS));
+        let report = cache.append(2, &second).expect("append B");
+        assert_eq!(
+            report.shared, 0,
+            "a block that matches only after a different prefix is not a prefix hit"
+        );
+        let table = cache.table(2).expect("table");
+        assert_ne!(
+            table.page_for(0),
+            table.page_for(1),
+            "the second block must keep its own page"
+        );
+        cache.check_invariants().expect("invariants");
+    }
+
+    #[test]
+    fn a_repeated_block_must_not_alias_one_page_inside_one_sequence() {
+        let mut cache = PagedKvCache::new(PagedGeometry::new(8, 4).expect("geometry"));
+        cache.add_sequence(1).expect("add");
+        let report = cache
+            .append(1, &vec![1u32; 2 * KV_PAGE_TOKENS])
+            .expect("append");
+        assert_eq!(report.shared, 0, "nothing was cached before this prompt");
+        cache
+            .check_invariants()
+            .expect("one sequence must be allowed to repeat a 64-token block");
+    }
+
+    #[test]
+    fn a_full_prefix_still_shares_every_leading_block() {
+        let mut cache = PagedKvCache::new(PagedGeometry::new(8, 4).expect("geometry"));
+        cache.add_sequence(1).expect("add");
+        let mut prompt = vec![4u32; KV_PAGE_TOKENS];
+        prompt.extend(std::iter::repeat_n(5u32, KV_PAGE_TOKENS));
+        assert_eq!(cache.append(1, &prompt).expect("append A").shared, 0);
+        cache.free_sequence(1).expect("free A");
+        cache.add_sequence(2).expect("add B");
+        let report = cache.append(2, &prompt).expect("append B");
+        assert_eq!(report.shared, 2);
+        let b0 = cache.table(2).expect("B").page_for(0);
+        let b1 = cache.table(2).expect("B").page_for(1);
+        cache.add_sequence(3).expect("add C");
+        cache.append(3, &prompt).expect("append C");
+        let c0 = cache.table(3).expect("C").page_for(0);
+        let c1 = cache.table(3).expect("C").page_for(1);
+        assert_eq!(b0, c0);
+        assert_eq!(b1, c1);
+        cache.check_invariants().expect("invariants");
+    }
+
+    #[test]
     fn the_invariant_check_catches_a_referenced_page_with_no_block() {
         let mut cache = PagedKvCache::new(geometry());
         cache.add_sequence(1).expect("add");
@@ -934,5 +1158,38 @@ mod tests {
             cache.check_invariants(),
             Err(PagingError::Invariant(_))
         ));
+    }
+
+    #[test]
+    fn a_fork_that_fails_mid_chain_leaves_donor_refs_tail_slots_and_free_list_untouched() {
+        let mut cache = PagedKvCache::new(PagedGeometry::new(8, 4).expect("geometry"));
+        cache.add_sequence(1).expect("add");
+        let prompt = tokens(3, 2 * KV_PAGE_TOKENS);
+        cache.append(1, &prompt).expect("append");
+        let first = prefix_block_key(0, &prompt[..KV_PAGE_TOKENS]);
+        let second = {
+            let key0 = prefix_block_key(0, &prompt[..KV_PAGE_TOKENS]);
+            prefix_block_key(key0, &prompt[KV_PAGE_TOKENS..])
+        };
+        assert!(cache.cached.contains_key(&first));
+        let removed = cache.cached.remove(&second).expect("second key cached");
+        let before = cache.stats();
+
+        // The first block validates, then the second block's cached entry is missing. The failed
+        // fork must not have incremented the first block's refs or popped a tail slot.
+        assert_eq!(
+            cache.fork(1, 2, 2),
+            Err(PagingError::BadFork("a shared block is not cached"))
+        );
+        let after = cache.stats();
+        assert_eq!(after.tails_free, before.tails_free);
+        assert_eq!(after.blocks_cached, before.blocks_cached);
+        assert_eq!(after.shared_references, before.shared_references);
+        assert_eq!(after.pages_free, before.pages_free);
+        assert_eq!(cache.cached[&first].refs, 1);
+        assert!(cache.sequence(2).is_none());
+
+        cache.cached.insert(second, removed);
+        cache.check_invariants().expect("restored invariants");
     }
 }

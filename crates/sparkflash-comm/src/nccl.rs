@@ -78,7 +78,9 @@
 //! not an error) and the port's step sync is the only detection. The distinction matters because
 //! the run record must not claim a check that could not be performed.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fmt;
 use std::ptr;
 
@@ -471,6 +473,7 @@ pub trait SymbolLoader {
 
 /// The real `dlopen` loader.
 struct DlLoader {
+    #[cfg(unix)]
     handle: *mut c_void,
     name: String,
 }
@@ -486,28 +489,43 @@ impl DlLoader {
     /// shape must not depend on whether the machine happens to ship libnccl. Production always
     /// passes NCCL_LIBRARY_NAMES.
     fn open_named(names: &[&'static str]) -> Result<Self, NcclError> {
-        let mut detail = String::from("dlopen returned a null handle without a dlerror message");
-        for name in names {
-            let cname = CString::new(*name).expect("soname has no interior nul");
-            // SAFETY: cname is a valid NUL-terminated string and the flags are dlopen constants.
-            let handle = unsafe { libc::dlopen(cname.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            if !handle.is_null() {
-                return Ok(Self {
-                    handle,
-                    name: (*name).to_owned(),
-                });
+        #[cfg(unix)]
+        {
+            let mut detail =
+                String::from("dlopen returned a null handle without a dlerror message");
+            for name in names {
+                let cname = CString::new(*name).expect("soname has no interior nul");
+                // SAFETY: cname is a valid NUL-terminated string and the flags are dlopen constants.
+                let handle =
+                    unsafe { libc::dlopen(cname.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+                if !handle.is_null() {
+                    return Ok(Self {
+                        handle,
+                        name: (*name).to_owned(),
+                    });
+                }
+                detail = dl_error();
             }
-            detail = dl_error();
+            Err(NcclError::LibraryAbsent {
+                tried: names.to_vec(),
+                detail,
+            })
         }
-        Err(NcclError::LibraryAbsent {
-            tried: names.to_vec(),
-            detail,
-        })
+        #[cfg(not(unix))]
+        {
+            Err(NcclError::LibraryAbsent {
+                tried: names.to_vec(),
+                detail:
+                    "NCCL is loaded with dlopen of libnccl.so, which this host does not provide"
+                        .to_owned(),
+            })
+        }
     }
 }
 
 impl Drop for DlLoader {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if !self.handle.is_null() {
             // SAFETY: the handle came from dlopen and is closed exactly once here.
             unsafe { libc::dlclose(self.handle) };
@@ -521,19 +539,28 @@ impl SymbolLoader for DlLoader {
     }
 
     fn symbol(&self, name: &str) -> Option<*mut c_void> {
-        let cname = CString::new(name).ok()?;
-        // Clear any stale error, then look the symbol up.
-        let _ = dl_error();
-        // SAFETY: the handle is open and cname is a valid NUL-terminated string.
-        let pointer = unsafe { libc::dlsym(self.handle, cname.as_ptr()) };
-        if pointer.is_null() {
+        #[cfg(unix)]
+        {
+            let cname = CString::new(name).ok()?;
+            // Clear any stale error, then look the symbol up.
+            let _ = dl_error();
+            // SAFETY: the handle is open and cname is a valid NUL-terminated string.
+            let pointer = unsafe { libc::dlsym(self.handle, cname.as_ptr()) };
+            if pointer.is_null() {
+                None
+            } else {
+                Some(pointer)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
             None
-        } else {
-            Some(pointer)
         }
     }
 }
 
+#[cfg(unix)]
 fn dl_error() -> String {
     // SAFETY: dlerror returns either NULL or a valid NUL-terminated string owned by libc.
     unsafe {

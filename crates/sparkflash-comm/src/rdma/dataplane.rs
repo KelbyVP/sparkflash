@@ -110,6 +110,45 @@ pub(crate) fn rail_halves(elements: usize, rail_count: usize) -> Result<RailHalv
     }
 }
 
+/// Which rails carry bytes of a frame: rail 0 always carries the header, and rail 1 is used only
+/// when its half has at least one element.
+#[must_use]
+pub(crate) fn rails_for_frame(halves: &RailHalves) -> [bool; 2] {
+    [true, halves.rail1_bytes > 0]
+}
+
+/// Whether one frame's completions have all arrived.
+///
+/// A zero-byte rail-1 half posts no receive WR and is never awaited.
+pub(crate) fn frame_ready(
+    halves: &RailHalves,
+    arrivals: [Option<u32>; 2],
+    rail_count: usize,
+) -> bool {
+    let rails = rails_for_frame(halves);
+    let rail0_done = !rails[0] || arrivals[0].is_some();
+    let rail1_done = rail_count == 1 || !rails[1] || arrivals[1].is_some();
+    rail0_done && rail1_done
+}
+
+/// Accounts one successfully posted send WR and propagates a post failure after the accounting
+/// for every earlier rail has already been applied.
+fn account_posted_send(
+    pending_sends: &mut usize,
+    ledger: &mut RailLedger,
+    plan: &WritePlan,
+    result: Result<(), CommError>,
+) -> Result<(), CommError> {
+    result?;
+    *pending_sends += 1;
+    if plan.rail == 0 {
+        ledger.rail0_bytes += plan.bytes as u64;
+    } else {
+        ledger.rail1_bytes += plan.bytes as u64;
+    }
+    Ok(())
+}
+
 /// Byte layout of one rail's registered staging buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SlotLayout {
@@ -941,12 +980,17 @@ impl Exchange for DataPlane {
             }
             arrivals.push([None, None]);
         }
-        for (peer, _) in expected {
+        for (peer, elements) in expected {
             let offset = self.slot.inbox_offset(*peer, tag.phase);
             let length = u32::try_from(self.slot.slot_bytes()).map_err(|_| {
                 CommError::InvalidLayout("slot does not fit a scatter/gather length".to_owned())
             })?;
+            let halves = rail_halves(*elements, self.rail_count)?;
+            let rails = rails_for_frame(&halves);
             for rail in 0..self.rail_count {
+                if !rails[rail] {
+                    continue;
+                }
                 let mut sge = IbvSge {
                     addr: self.rails[rail].mr.addr() + offset as u64,
                     length,
@@ -1027,7 +1071,6 @@ impl Exchange for DataPlane {
             peer_mr,
             peer_rkey,
         );
-        let mut posted = 0;
         for plan in &plans {
             let rail = &self.rails[plan.rail];
             let mut sge = IbvSge {
@@ -1038,15 +1081,9 @@ impl Exchange for DataPlane {
                 lkey: rail.mr.lkey(),
             };
             let mut wr = send_wr(plan, &mut sge);
-            rail.qps[to].post_send(&mut wr)?;
-            posted += 1;
-            if plan.rail == 0 {
-                self.ledger.rail0_bytes += plan.bytes as u64;
-            } else {
-                self.ledger.rail1_bytes += plan.bytes as u64;
-            }
+            let result = rail.qps[to].post_send(&mut wr);
+            account_posted_send(&mut self.pending_sends, &mut self.ledger, plan, result)?;
         }
-        self.pending_sends += posted;
         self.ledger.transfers += 1;
         self.ledger.element_writes += payload.len() as u64;
         Ok(())
@@ -1084,9 +1121,8 @@ impl Exchange for DataPlane {
                 if phase.frames[index].is_some() {
                     continue;
                 }
-                let rail0_done = phase.arrivals[index][0].is_some();
-                let rail1_done = self.rail_count == 1 || phase.arrivals[index][1].is_some();
-                if rail0_done && rail1_done {
+                let halves = rail_halves(phase.expected[index].1, self.rail_count)?;
+                if frame_ready(&halves, phase.arrivals[index], self.rail_count) {
                     let assembled = self.assemble_frame(&phase, index)?;
                     phase.frames[index] = Some(assembled);
                 }
@@ -1309,6 +1345,92 @@ mod tests {
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].bytes, FRAME_HEADER_BYTES + elements * 2);
         assert_eq!(imm_decode(u32::from_be(plans[0].imm)).0, 1);
+    }
+
+    #[test]
+    fn zero_byte_rail1_is_neither_armed_nor_awaited() {
+        let slot = SlotLayout::new(4, 2 * 1024 * 1024).unwrap_or_else(|error| panic!("{error}"));
+        let tag = ExchangeTag {
+            seq: 1,
+            kind: ExchangeKind::Reduce,
+            phase: 0,
+        };
+        for elements in [0_usize, 1] {
+            let halves = rail_halves(elements, 2).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(halves.rail1_bytes, 0);
+            assert_eq!(rails_for_frame(&halves), [true, false]);
+            let plans = plan_writes(&slot, &halves, 0, 0, tag, 0, [0, 0], [0, 0]);
+            assert_eq!(plans.len(), 1, "no rail-1 send plan when rail 1 is empty");
+            let rail0_done = (FRAME_HEADER_BYTES + halves.rail0_bytes) as u32;
+            assert!(
+                frame_ready(&halves, [Some(rail0_done), None], 2),
+                "rail 1 must not be awaited when its half is empty"
+            );
+            assert!(!frame_ready(&halves, [None, None], 2));
+        }
+
+        let halves = rail_halves(2, 2).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(rails_for_frame(&halves), [true, true]);
+        assert!(!frame_ready(&halves, [Some(1), None], 2));
+        assert!(frame_ready(&halves, [Some(1), Some(2)], 2));
+
+        let single = rail_halves(5, 1).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(rails_for_frame(&single), [true, false]);
+        assert!(frame_ready(&single, [Some(1), None], 1));
+    }
+
+    #[test]
+    fn failed_second_rail_post_keeps_first_rail_send_accounting() {
+        let slot = SlotLayout::new(4, 1024 * 1024).unwrap_or_else(|error| panic!("{error}"));
+        let tag = ExchangeTag {
+            seq: 3,
+            kind: ExchangeKind::Gather,
+            phase: 0,
+        };
+        let halves = rail_halves(10, 2).unwrap_or_else(|error| panic!("{error}"));
+        let plans = plan_writes(&slot, &halves, 1, 0, tag, 0, [0x1000, 0x2000], [1, 2]);
+        assert_eq!(plans.len(), 2);
+
+        let mut pending_sends = 0usize;
+        let mut ledger = RailLedger::default();
+        account_posted_send(&mut pending_sends, &mut ledger, &plans[0], Ok(()))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let error = account_posted_send(
+            &mut pending_sends,
+            &mut ledger,
+            &plans[1],
+            Err(CommError::Protocol("rail 1 post_send failed".to_owned())),
+        )
+        .expect_err("rail-1 failure must propagate");
+        assert!(error.to_string().contains("rail 1 post_send failed"));
+        assert_eq!(pending_sends, 1);
+        assert_eq!(ledger.rail0_bytes, plans[0].bytes as u64);
+        assert_eq!(ledger.rail1_bytes, 0);
+
+        // A rail-0 failure posts nothing and accounts for nothing.
+        let mut pending_sends = 0usize;
+        let mut ledger = RailLedger::default();
+        let error = account_posted_send(
+            &mut pending_sends,
+            &mut ledger,
+            &plans[0],
+            Err(CommError::Protocol("rail 0 post_send failed".to_owned())),
+        )
+        .expect_err("rail-0 failure must propagate");
+        assert!(error.to_string().contains("rail 0 post_send failed"));
+        assert_eq!(pending_sends, 0);
+        assert_eq!(ledger, RailLedger::default());
+
+        // Both successful posts are counted before returning.
+        let mut pending_sends = 0usize;
+        let mut ledger = RailLedger::default();
+        for plan in &plans {
+            account_posted_send(&mut pending_sends, &mut ledger, plan, Ok(()))
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+        assert_eq!(pending_sends, 2);
+        assert_eq!(ledger.rail0_bytes, plans[0].bytes as u64);
+        assert_eq!(ledger.rail1_bytes, plans[1].bytes as u64);
     }
 
     #[test]

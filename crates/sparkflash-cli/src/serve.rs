@@ -6976,15 +6976,13 @@ pub(crate) mod paged_serve {
             id: SeqId,
             tokens: &[u32],
         ) -> Result<AppendReport, PagingError> {
-            let result = self.cache.append(id, tokens);
-            // A refused append may still have applied a prefix of `tokens`; rewrite whatever the
-            // cache now holds so the source pool and the block table cannot disagree on error.
+            let report = self.cache.append(id, tokens)?;
             self.tails
                 .entry(id)
                 .or_insert_with(|| vec![0u8; SWA_TAIL_BYTES]);
             self.rewrite(id)?;
             self.check_invariants()?;
-            result
+            Ok(report)
         }
 
         pub(crate) fn preempt(&mut self, id: SeqId) -> Result<FreeReport, PagingError> {
@@ -7409,11 +7407,20 @@ pub(crate) mod paged_serve {
                 matches!(error, PagingError::Capacity { .. }),
                 "expected Capacity, got {error}"
             );
-            assert_eq!(paged.len(2).expect("seq 2 length"), 64);
+            assert_eq!(paged.len(2).expect("seq 2 length"), 0);
             paged.preempt(1).expect("preempt seq 1 frees two pages");
             paged
-                .append(2, &short2[64..])
+                .append(2, &short2)
                 .expect("seq 2 finishes from the freed pages");
+            // While seq 2 holds two of the three pages, a recompute of seq 1 is refused without
+            // losing seq 1's remembered tokens.
+            let recompute_err = paged
+                .recompute(1)
+                .expect_err("seq 1 needs two pages while only one is free");
+            assert!(
+                matches!(recompute_err, PagingError::Capacity { .. }),
+                "expected Capacity on early recompute, got {recompute_err}"
+            );
             let mut dense2 = dense(20, short2.len());
             dense2.append(&short2);
             let reference2 = dense2.step(64).expect("dense seq 2 step");

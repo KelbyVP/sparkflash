@@ -526,6 +526,13 @@ fn run_request(
     held: &mut Option<Box<dyn ModelSession>>,
 ) -> Result<(), String> {
     let started = Instant::now();
+    // Refuse before taking the held sequence. This request never forwards a token, and taking
+    // the sequence first would drop a prefix the next request can still continue from.
+    if job.logprobs.wants_prompt() {
+        return Err(
+            "the generic host backend does not expose per-position prompt logits yet".to_owned(),
+        );
+    }
     let (mut session, cached) = match held.take() {
         Some(session) => match reusable_prefix_len(session.as_ref(), &job.prompt_tokens) {
             Some(cached) => (session, cached),
@@ -544,11 +551,6 @@ fn run_request(
         ),
     };
     session.set_sampling(job.sampling);
-    if job.logprobs.wants_prompt() {
-        return Err(
-            "the generic host backend does not expose per-position prompt logits yet".to_owned(),
-        );
-    }
     // The worker owns the decision, so the client learns the hit before the prefill runs and the
     // event stays first in the stream.
     job.replies

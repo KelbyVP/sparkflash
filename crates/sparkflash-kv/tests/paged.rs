@@ -352,6 +352,189 @@ fn tail_slots_are_a_hard_capacity() {
 }
 
 #[test]
+fn freeing_one_sharer_reports_only_the_pages_actually_returned() {
+    let mut cache = pool(4, 2);
+    cache.add_sequence(1).expect("add A");
+    cache.add_sequence(2).expect("add B");
+    let block = tokens(42, KV_PAGE_TOKENS);
+    cache.append(1, &block).expect("append A");
+    cache.append(2, &block).expect("append B");
+    check(&cache);
+    let before = cache.stats();
+    assert_eq!(before.pages_in_use, 1);
+    assert_eq!(before.shared_references, 1);
+
+    let report = cache.free_sequence(1).expect("free A");
+    check(&cache);
+    assert_eq!(
+        report.freed_pages, 0,
+        "B still references the page, so nothing returned to the free list"
+    );
+    assert_eq!(report.retained_blocks, 0);
+    assert!(report.freed_tail);
+    assert_eq!(cache.stats().pages_free, before.pages_free);
+    assert_eq!(cache.stats().shared_references, 0);
+    assert_eq!(cache.stats().pages_in_use, 1);
+
+    let report = cache.free_sequence(2).expect("free B");
+    check(&cache);
+    assert_eq!(report.freed_pages, 1);
+    assert_eq!(report.retained_blocks, 1);
+    assert_eq!(cache.stats().pages_free, before.pages_free + 1);
+}
+
+#[test]
+fn preempting_a_sharer_does_not_report_pages_the_peer_still_holds() {
+    let mut cache = pool(4, 2);
+    cache.add_sequence(1).expect("add A");
+    cache.add_sequence(2).expect("add B");
+    let block = tokens(7, 2 * KV_PAGE_TOKENS);
+    cache.append(1, &block).expect("append A");
+    cache.append(2, &block).expect("append B");
+    check(&cache);
+    let before = cache.stats();
+    assert_eq!(before.pages_in_use, 2);
+    assert_eq!(before.shared_references, 2);
+
+    let report = cache.preempt(1).expect("preempt A");
+    check(&cache);
+    assert_eq!(report.freed_pages, 0);
+    assert_eq!(report.retained_blocks, 0);
+    assert!(report.freed_tail);
+    assert_eq!(cache.stats().pages_free, before.pages_free);
+    assert_eq!(cache.stats().pages_in_use, 2);
+
+    let report = cache.truncate(2, 0).expect("truncate B to zero");
+    check(&cache);
+    assert_eq!(report.freed_pages, 2);
+    assert_eq!(report.retained_blocks, 2);
+    assert_eq!(cache.stats().pages_free, before.pages_free + 2);
+}
+
+#[test]
+fn truncating_a_shared_prefix_counts_only_the_blocks_actually_freed() {
+    let mut cache = pool(4, 2);
+    cache.add_sequence(1).expect("add A");
+    cache.add_sequence(2).expect("add B");
+    let block = tokens(11, 2 * KV_PAGE_TOKENS);
+    cache.append(1, &block).expect("append A");
+    cache.append(2, &block).expect("append B");
+    check(&cache);
+    let before = cache.stats();
+    assert_eq!(before.shared_references, 2);
+
+    // B still holds both shared blocks, so dropping A's table entries returns nothing.
+    let report = cache.truncate(1, 0).expect("truncate A");
+    check(&cache);
+    assert_eq!(report.freed_pages, 0);
+    assert_eq!(report.retained_blocks, 0);
+    assert_eq!(cache.stats().pages_free, before.pages_free);
+    assert_eq!(cache.stats().pages_in_use, 2);
+
+    // Dropping B's copies now returns both pages and keeps both cached hashes.
+    let report = cache.truncate(2, 0).expect("truncate B");
+    check(&cache);
+    assert_eq!(report.freed_pages, 2);
+    assert_eq!(report.retained_blocks, 2);
+    assert_eq!(cache.stats().pages_free, before.pages_free + 2);
+}
+
+#[test]
+fn an_overflowing_fork_is_refused_without_touching_refs_tails_or_free_pages() {
+    let mut cache = pool(4, 3);
+    cache.add_sequence(1).expect("add");
+    cache.append(1, &tokens(0, KV_PAGE_TOKENS)).expect("append");
+    check(&cache);
+    let before = cache.stats();
+    assert_eq!(
+        cache.fork(1, 2, usize::MAX),
+        Err(PagingError::BadFork(
+            "the donor is shorter than the requested prefix"
+        ))
+    );
+    let after = cache.stats();
+    assert_eq!(after.pages_free, before.pages_free);
+    assert_eq!(after.tails_free, before.tails_free);
+    assert_eq!(after.blocks_cached, before.blocks_cached);
+    assert_eq!(after.shared_references, before.shared_references);
+    assert_eq!(after.sequences, before.sequences);
+    check(&cache);
+    // The pool is still usable afterwards.
+    cache.fork(1, 2, 1).expect("valid fork");
+    check(&cache);
+}
+
+#[test]
+fn a_refused_partial_append_rolls_back_its_pages_and_cached_block() {
+    let mut cache = pool(2, 2);
+    cache.add_sequence(1).expect("add A");
+    cache.add_sequence(2).expect("add B");
+    cache
+        .append(1, &tokens(0, KV_PAGE_TOKENS))
+        .expect("fill one page");
+    check(&cache);
+    let before = cache.stats();
+    assert_eq!(before.pages_free, 1);
+
+    // Three complete blocks need three pages, but only one is free. The first block is allocated
+    // and cached before the second block's allocation fails.
+    let error = cache
+        .append(2, &tokens(500, KV_PAGE_TOKENS + 1))
+        .expect_err("second block cannot fit");
+    assert_eq!(error, PagingError::Capacity { pages: 2 });
+    check(&cache);
+    let after = cache.stats();
+    assert_eq!(after.pages_free, before.pages_free);
+    assert_eq!(after.blocks_cached, before.blocks_cached);
+    assert_eq!(after.pages_in_use, before.pages_in_use);
+    assert_eq!(after.evictions, before.evictions);
+    assert_eq!(after.prefix_hits, before.prefix_hits);
+    let sequence = cache.sequence(2).expect("B");
+    assert!(sequence.tokens().is_empty());
+    assert_eq!(cache.table(2).expect("B").len(), 0);
+    // The sequence's table is still usable after the rollback.
+    cache
+        .append(2, &tokens(500, KV_PAGE_TOKENS))
+        .expect("one block fits on retry");
+    check(&cache);
+}
+
+#[test]
+fn a_refused_append_restores_a_partial_block_replaced_by_a_shared_one() {
+    let mut cache = pool(2, 2);
+    cache.add_sequence(1).expect("add A");
+    cache.add_sequence(2).expect("add B");
+    let prefix = tokens(900, KV_PAGE_TOKENS);
+    cache.append(1, &prefix).expect("cache complete block");
+    cache
+        .append(2, &prefix[..KV_PAGE_TOKENS - 1])
+        .expect("partial block");
+    check(&cache);
+    assert_eq!(cache.stats().pages_free, 0);
+    let partial_page = cache.table(2).expect("B").page_for(0).expect("page");
+
+    // The next token completes B's partial block (sharing A's cached page and freeing the old
+    // page), then the following block allocation fails because the pool is full again.
+    let before = cache.stats();
+    let mut input = prefix[KV_PAGE_TOKENS - 1..].to_vec();
+    input.extend(tokens(5, 6 * KV_PAGE_TOKENS));
+    let error = cache
+        .append(2, &input)
+        .expect_err("second block cannot fit in the two-page pool");
+    assert_eq!(error, PagingError::Capacity { pages: 2 });
+    check(&cache);
+    let after = cache.stats();
+    assert_eq!(after.pages_free, before.pages_free);
+    assert_eq!(after.shared_references, before.shared_references);
+    assert_eq!(after.blocks_cached, before.blocks_cached);
+    assert_eq!(after.prefix_hits, before.prefix_hits);
+    let sequence = cache.sequence(2).expect("B");
+    assert_eq!(sequence.tokens().len(), KV_PAGE_TOKENS - 1);
+    assert_eq!(cache.table(2).expect("B").page_for(0), Some(partial_page));
+    assert_eq!(cache.stats().pages_in_use, 2);
+}
+
+#[test]
 fn a_scripted_mixed_trace_keeps_every_invariant() {
     let mut cache = pool(8, 3);
     cache.add_sequence(10).expect("add");

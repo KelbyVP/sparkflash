@@ -487,6 +487,7 @@ impl ProbeFailure {
         let unusable_toolchain = stderr.contains("Unsupported gpu architecture")
             || stderr.contains("unsupported architecture")
             || stderr.contains("unsupported CUDA gpu architecture")
+            || stderr.contains("is not defined for option 'gpu-architecture'")
             || stderr.contains("Unknown option")
             || stderr.contains("Unrecognized")
             || stderr.contains("unknown argument")
@@ -556,6 +557,7 @@ fn compile_cubin(nvcc: &Path, arch: &str, source: &Path, cubin: &Path) -> bool {
     if stderr.contains("Unsupported gpu architecture")
         || stderr.contains("unsupported architecture")
         || stderr.contains("unsupported CUDA gpu architecture")
+        || stderr.contains("is not defined for option 'gpu-architecture'")
     {
         println!(
             "cargo:warning=sparkflash-kernels: {} cannot target {arch}; the shared model images              are not built. Set SPARKFLASH_CUDA_ARCH to a supported architecture.",

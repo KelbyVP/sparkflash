@@ -22,7 +22,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
-use sparkflash_api::engine::{Capabilities, FinishReason, MockEngine};
+use sparkflash_api::engine::{
+    Capabilities, FinishReason, LogprobAlternative, MockEngine, TokenLogprob,
+};
 use sparkflash_api::qwen::QwenResponseEngine;
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
@@ -30,20 +32,54 @@ use tower::ServiceExt as _;
 
 const MODEL: &str = "nvidia/Qwen3.8-Flash-Next-NVFP4";
 
-fn app() -> Router {
-    let engine = MockEngine::new(MODEL)
-        .with_capabilities(Capabilities::ALL)
-        .content(&[
-            "I need to inspect the repository.",
-            "\n</think>\n\n",
-            "I'll look.\n\n",
-            "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/lib.rs\n</parameter>\n",
-            "</function>\n</tool_call>",
-        ])
-        .with_finish_reason(FinishReason::Stop);
+const PIECES: [&str; 5] = [
+    "I need to inspect the repository.",
+    "\n</think>\n\n",
+    "I'll look.\n\n",
+    "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/lib.rs\n</parameter>\n",
+    "</function>\n</tool_call>",
+];
+
+fn wrapped_app(engine: MockEngine) -> Router {
     router(
         AppState::new(QwenResponseEngine::layer(Arc::new(engine))).with_fixed_time(1_700_000_000),
     )
+}
+
+fn app() -> Router {
+    let engine = MockEngine::new(MODEL)
+        .with_capabilities(Capabilities::ALL)
+        .content(&PIECES)
+        .with_finish_reason(FinishReason::Stop);
+    wrapped_app(engine)
+}
+
+fn logprob_app() -> Router {
+    let logprobs = PIECES
+        .iter()
+        .enumerate()
+        .map(|(index, piece)| {
+            let token_id = u32::try_from(index).expect("small index");
+            TokenLogprob {
+                token_id,
+                token: (*piece).to_owned(),
+                logprob: -0.25,
+                rank: Some(1),
+                top: vec![LogprobAlternative {
+                    token_id,
+                    token: (*piece).to_owned(),
+                    logprob: -0.25,
+                    rank: Some(1),
+                }],
+            }
+        })
+        .collect();
+    let engine = MockEngine::new(MODEL)
+        .with_capabilities(Capabilities::ALL)
+        .content(&PIECES)
+        .with_token_logprobs(logprobs)
+        .with_finish_reason(FinishReason::Stop);
+    wrapped_app(engine)
 }
 
 async fn send(app: Router, body: &Value) -> (StatusCode, Vec<u8>) {
@@ -149,4 +185,46 @@ async fn streamed_chat_carries_reasoning_content_and_tool_call_deltas() {
     assert_eq!(name.as_deref(), Some("read_file"));
     assert_eq!(arguments, r#"{"path":"src/lib.rs"}"#);
     assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+}
+
+#[tokio::test]
+async fn reasoning_and_tool_tag_tokens_keep_their_logprobs_buffered_and_streamed() {
+    let mut buffered = body("inspect the repo");
+    buffered["logprobs"] = json!(true);
+    buffered["top_logprobs"] = json!(0);
+    let (status, bytes) = send(logprob_app(), &buffered).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&bytes).expect("JSON body");
+    let buffered_tokens: Vec<&str> = body["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .expect("content logprobs")
+        .iter()
+        .map(|entry| entry["token"].as_str().expect("token"))
+        .collect();
+    assert_eq!(buffered_tokens, PIECES);
+
+    let mut streamed = buffered;
+    streamed["stream"] = json!(true);
+    let (status, bytes) = send(logprob_app(), &streamed).await;
+    assert_eq!(status, StatusCode::OK);
+    let frames: Vec<Value> = String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).expect("SSE frame"))
+        .collect();
+    let streamed_tokens: Vec<&str> = frames
+        .iter()
+        .flat_map(|frame| {
+            frame["choices"][0]["logprobs"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .map(|entry| entry["token"].as_str().expect("token"))
+        .collect();
+    assert_eq!(
+        streamed_tokens, PIECES,
+        "every generated token keeps its logprob even when <think>/<tool_call> tags are routed out of content"
+    );
 }

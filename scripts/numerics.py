@@ -497,8 +497,12 @@ def entry_snippet(reference: dict, reference_path: str, registered: dict | None 
 
 
 def is_profile(path: str) -> bool:
-    """Whether a repository path is an arm profile: [PROFILE_GLOB], matched whole."""
-    pure = PurePosixPath(path)
+    """Whether a repository path is an arm profile: [PROFILE_GLOB], matched whole.
+
+    Git reports forward slashes. `Path.relative_to` on Windows reports backslashes.
+    Both name the same file, so the match uses forward slashes.
+    """
+    pure = PurePosixPath(path.replace("\\", "/"))
     return len(pure.parts) == len(PurePosixPath(PROFILE_GLOB).parts) and pure.match(PROFILE_GLOB)
 
 

@@ -50,6 +50,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -552,19 +553,7 @@ impl FileBackedTier {
         probed: Option<u64>,
     ) -> Result<Self, KvError> {
         let (file, alignment, direct) = match probed {
-            Some(alignment) => {
-                let direct = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(path);
-                match direct {
-                    Ok(file) => (file, alignment, true),
-                    Err(_) => (open_buffered(path)?, 1, false),
-                }
-            }
+            Some(alignment) => open_direct_or_buffered(path, alignment)?,
             None => (open_buffered(path)?, 1, false),
         };
         let slot_bytes = if direct {
@@ -707,9 +696,9 @@ impl TierBackend for FileBackedTier {
             let (mut buffer, start) = aligned_buffer(self.slot_bytes, self.alignment);
             let end = start + self.slot_bytes as usize;
             buffer[start..start + data.len()].copy_from_slice(data);
-            self.file.write_all_at(&buffer[start..end], offset)
+            write_all_at(&self.file, &buffer[start..end], offset)
         } else {
-            self.file.write_all_at(data, offset)
+            write_all_at(&self.file, data, offset)
         };
         if let Err(source) = written {
             // The slot was claimed for a page that never landed, so hand it back rather than
@@ -736,20 +725,18 @@ impl TierBackend for FileBackedTier {
         if self.direct {
             let (mut buffer, start) = aligned_buffer(self.slot_bytes, self.alignment);
             let end = start + self.slot_bytes as usize;
-            self.file
-                .read_exact_at(&mut buffer[start..end], offset)
-                .map_err(|source| KvError::Io {
+            read_exact_at(&self.file, &mut buffer[start..end], offset).map_err(|source| {
+                KvError::Io {
                     path: self.path.clone(),
                     source,
-                })?;
+                }
+            })?;
             out.copy_from_slice(&buffer[start..start + out.len()]);
         } else {
-            self.file
-                .read_exact_at(out, offset)
-                .map_err(|source| KvError::Io {
-                    path: self.path.clone(),
-                    source,
-                })?;
+            read_exact_at(&self.file, out, offset).map_err(|source| KvError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
         }
         Ok(())
     }
@@ -779,6 +766,118 @@ fn open_buffered(path: &Path) -> Result<File, KvError> {
             path: path.to_path_buf(),
             source,
         })
+}
+
+/// Opens with `O_DIRECT` when this host has it. A refusal, or a host without the flag, uses
+/// buffered I/O and alignment 1.
+fn open_direct_or_buffered(path: &Path, alignment: u64) -> Result<(File, u64, bool), KvError> {
+    #[cfg(unix)]
+    {
+        let direct = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_DIRECT)
+            .open(path);
+        match direct {
+            Ok(file) => Ok((file, alignment, true)),
+            Err(_) => Ok((open_buffered(path)?, 1, false)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = alignment;
+        Ok((open_buffered(path)?, 1, false))
+    }
+}
+
+/// Reads `buf.len()` bytes at `offset`.
+///
+/// Unix `pread` leaves the cursor where it was. Windows `seek_read` moves the
+/// shared cursor to the end of the transfer.
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        FileExt::read_exact_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::io::ErrorKind;
+        use std::os::windows::fs::FileExt;
+        let mut buf = buf;
+        let mut offset = offset;
+        while !buf.is_empty() {
+            if offset > i64::MAX as u64 {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "file offset does not fit in a signed 64-bit position",
+                ));
+            }
+            match FileExt::seek_read(file, buf, offset) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(read) => {
+                    let read = u64::try_from(read).expect("a read length fits in u64");
+                    buf = &mut buf[read as usize..];
+                    offset = offset.checked_add(read).ok_or_else(|| {
+                        std::io::Error::new(ErrorKind::InvalidInput, "file offset overflow")
+                    })?;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes every byte of `buf` at `offset`.
+///
+/// Unix `pwrite` leaves the cursor where it was. Windows `seek_write` moves the
+/// shared cursor to the end of the transfer.
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        FileExt::write_all_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::io::ErrorKind;
+        use std::os::windows::fs::FileExt;
+        let mut buf = buf;
+        let mut offset = offset;
+        while !buf.is_empty() {
+            if offset > i64::MAX as u64 {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "file offset does not fit in a signed 64-bit position",
+                ));
+            }
+            match FileExt::seek_write(file, buf, offset) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                }
+                Ok(wrote) => {
+                    let wrote = u64::try_from(wrote).expect("a write length fits in u64");
+                    buf = &buf[wrote as usize..];
+                    offset = offset.checked_add(wrote).ok_or_else(|| {
+                        std::io::Error::new(ErrorKind::InvalidInput, "file offset overflow")
+                    })?;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
 }
 
 fn roster_path(path: &Path) -> PathBuf {
@@ -887,6 +986,21 @@ fn aligned_buffer(length: u64, alignment: u64) -> (Vec<u8>, usize) {
 /// # Errors
 /// Propagates an I/O error that is not an O_DIRECT capability failure.
 pub fn probe_direct_alignment(directory: &Path) -> std::io::Result<Option<u64>> {
+    // Windows has no O_DIRECT. The file tier still serves the page bytes through positioned
+    // reads; it just cannot bypass the cache.
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        Ok(None)
+    }
+    #[cfg(unix)]
+    {
+        probe_direct_alignment_unix(directory)
+    }
+}
+
+#[cfg(unix)]
+fn probe_direct_alignment_unix(directory: &Path) -> std::io::Result<Option<u64>> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -1569,6 +1683,32 @@ mod tests {
         assert_eq!(store.resident(Tier::Nvme), 0);
         assert_eq!(store.tracked_pages(), 2);
         store.check_invariants().expect("store invariants");
+    }
+
+    #[test]
+    fn a_buffered_file_tier_reads_the_page_back_at_its_offset() {
+        let dir = std::env::temp_dir().join(format!(
+            "sparkflash-kv-page-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("pages.bin");
+        let tier = FileBackedTier::open_buffered(Tier::Nvme, &path, 64, 2, false).expect("open");
+        assert!(!tier.is_direct(), "buffered open must not use O_DIRECT");
+        let first = [9u8; 64];
+        let second = [3u8; 64];
+        tier.write_page(PageId(0), &first).expect("write 0");
+        tier.write_page(PageId(1), &second).expect("write 1");
+        let mut out = [0u8; 64];
+        tier.read_page(PageId(1), &mut out).expect("read 1");
+        assert_eq!(out, second);
+        tier.read_page(PageId(0), &mut out).expect("read 0");
+        assert_eq!(out, first, "the second write moved the read off page 0");
+        drop(tier);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

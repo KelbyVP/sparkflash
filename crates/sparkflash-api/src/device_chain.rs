@@ -1525,19 +1525,29 @@ fn dump_path(dir: &Path, name: &str) -> PathBuf {
 ///
 /// The scaffold does not read the raw f32 rows yet (the S8 probe can compare digests), but a
 /// consumer that does must never follow a name outside the envelope directory. This helper is the
-/// one place that rule lives.
+/// one place that rule lives. A consumer joins the name onto the envelope directory. On Windows a
+/// leading slash or backslash is not absolute, and `Path::join` keeps the drive and drops the
+/// envelope. A drive-relative name such as `C:file` replaces the directory. A parent component
+/// (`..`) leaves the directory on every host.
 ///
 /// # Errors
-/// Returns the offending name when it is absolute or contains a parent-directory component.
+/// Returns the offending name when it is absolute, rooted, drive-prefixed, or contains a
+/// parent-directory component.
 pub fn check_relative_payload(name: &str) -> Result<(), String> {
     let path = Path::new(name);
     if path.is_absolute() {
         return Err(format!("payload path {name:?} is absolute"));
     }
-    if path
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
+    // `Prefix` is a Windows drive (`C:`) or UNC prefix. `RootDir` is a leading slash or
+    // backslash. Neither is `is_absolute()` on Windows, and both replace the envelope on join.
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::ParentDir
+        )
+    }) {
         return Err(format!(
             "payload path {name:?} escapes the envelope directory"
         ));
@@ -2128,10 +2138,48 @@ mod tests {
     }
 
     #[test]
+    // `Path::join` of a rooted name is the escape this test proves. Clippy's
+    // `join_absolute_paths` lint is that escape, so the test keeps the join.
+    #[allow(clippy::join_absolute_paths)]
     fn payload_paths_must_stay_inside_the_envelope_directory() {
+        let base = std::env::temp_dir().join("sparkflash-envelope");
+        assert!(base.is_absolute(), "the envelope base must be absolute");
+
         assert!(check_relative_payload("rows/000.bin").is_ok());
+        let inside = base.join("rows/000.bin");
+        assert!(
+            inside.starts_with(&base),
+            "rows/000.bin joined outside the envelope: {inside:?}"
+        );
+
+        // `..` stays lexically under the base until the path is normalized, so the
+        // guard has to reject the parent component itself.
         assert!(check_relative_payload("../outside.bin").is_err());
-        assert!(check_relative_payload("/tmp/outside.bin").is_err());
+
+        // A leading slash is absolute on Unix. On Windows it is only a root, and
+        // `Path::join` keeps the drive letter and drops the envelope directory.
+        let rooted = "/tmp/outside.bin";
+        let escaped = base.join(rooted);
+        assert!(
+            !escaped.starts_with(&base),
+            "this host did not treat {rooted} as an escape: {escaped:?}"
+        );
+        assert!(
+            check_relative_payload(rooted).is_err(),
+            "{rooted} joins to {escaped:?}, outside {base:?}"
+        );
+
+        // Drive-relative and backslash-rooted names replace the envelope on Windows.
+        // On Unix they are ordinary file names and stay inside the base.
+        for name in ["\\outside.bin", "C:outside.bin", "C:\\outside.bin"] {
+            let joined = base.join(name);
+            if !joined.starts_with(&base) {
+                assert!(
+                    check_relative_payload(name).is_err(),
+                    "{name} joins to {joined:?}, outside {base:?}"
+                );
+            }
+        }
     }
 
     #[test]

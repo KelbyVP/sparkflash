@@ -115,6 +115,12 @@ pub fn parse_completion(text: &str, thinking: bool) -> ParsedQwenCompletion {
 pub struct QwenStreamParser {
     thinking: bool,
     reasoning_done: bool,
+    /// True until the leading `<think>` echo has been removed or ruled out. A delta can carry
+    /// the open tag without the close, and a later delta must not be the first chance to strip it.
+    think_open_pending: bool,
+    /// True when `<think>` was removed and the template newline was not in that same buffer.
+    /// The next non-empty delta drops one leading newline, matching a one-shot parse.
+    drop_echo_newline: bool,
     newlines_after_reasoning: usize,
     buffer: String,
     calls: usize,
@@ -128,6 +134,8 @@ impl QwenStreamParser {
         Self {
             thinking,
             reasoning_done: !thinking,
+            think_open_pending: thinking,
+            drop_echo_newline: false,
             newlines_after_reasoning: 0,
             buffer: String::new(),
             calls: 0,
@@ -147,6 +155,28 @@ impl QwenStreamParser {
         }
         self.buffer.push_str(text);
         let mut events = Vec::new();
+        self.take_echo_newline();
+        // Hold a proper prefix of `<think>` until the next delta shows whether it is the
+        // template echo. Stripping only the chunk that also contains `</think>` leaves the
+        // open tag in the reasoning channel when the two markers arrive apart.
+        if self.thinking && !self.reasoning_done && self.think_open_pending {
+            const THINK_OPEN: &str = "<think>";
+            if let Some(rest) = self.buffer.strip_prefix(THINK_OPEN) {
+                self.think_open_pending = false;
+                if rest.is_empty() {
+                    self.buffer.clear();
+                    // The template writes `<think>\n`. The newline can be the next delta.
+                    self.drop_echo_newline = true;
+                } else {
+                    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+                    self.buffer = rest.to_owned();
+                }
+            } else if self.buffer.len() < THINK_OPEN.len() && THINK_OPEN.starts_with(&self.buffer) {
+                return events;
+            } else {
+                self.think_open_pending = false;
+            }
+        }
         if self.thinking && !self.reasoning_done {
             let Some(index) = self.buffer.find(THINK_CLOSE) else {
                 let cut = hold_back(&self.buffer, &[THINK_CLOSE]);
@@ -157,10 +187,9 @@ impl QwenStreamParser {
                 }
                 return events;
             };
-            let mut reasoning = self.buffer[..index].to_owned();
-            if let Some(rest) = reasoning.strip_prefix("<think>") {
-                reasoning = rest.strip_prefix('\n').unwrap_or(rest).to_owned();
-            }
+            // The leading `<think>` was removed when it completed. A later `<think>` is the
+            // model's text, including one that starts the chunk that also carries `</think>`.
+            let reasoning = self.buffer[..index].to_owned();
             self.buffer.drain(..index + THINK_CLOSE.len());
             self.newlines_after_reasoning = 2;
             self.skip_after_reasoning();
@@ -175,11 +204,9 @@ impl QwenStreamParser {
     /// Flushes the end of the answer.
     pub fn finish(&mut self) -> Vec<QwenEvent> {
         let mut events = Vec::new();
+        self.take_echo_newline();
         if self.thinking && !self.reasoning_done {
-            let mut reasoning = std::mem::take(&mut self.buffer);
-            if let Some(rest) = reasoning.strip_prefix("<think>") {
-                reasoning = rest.strip_prefix('\n').unwrap_or(rest).to_owned();
-            }
+            let reasoning = std::mem::take(&mut self.buffer);
             push_reasoning(&mut events, reasoning);
             self.reasoning_done = true;
         }
@@ -192,6 +219,18 @@ impl QwenStreamParser {
             events.push(QwenEvent::Content(text));
         }
         events
+    }
+
+    /// Drops one template newline that arrived after `<think>` had already been removed.
+    /// An empty buffer keeps the flag: the newline may still be in a later delta.
+    fn take_echo_newline(&mut self) {
+        if !self.drop_echo_newline || self.buffer.is_empty() {
+            return;
+        }
+        if self.buffer.starts_with('\n') {
+            self.buffer.drain(..1);
+        }
+        self.drop_echo_newline = false;
     }
 
     /// Consumes the template's blank line after `</think>`. The marker and the newlines can be
@@ -385,6 +424,11 @@ impl InferenceEngine for QwenResponseEngine {
                         stats,
                     } => finished = Some((finish_reason, usage, stats)),
                     EngineEvent::Error { .. } => {
+                        // A proper prefix of `<think>` or `</think>` is still in the parser.
+                        // Emit it before the error, or that text never reaches the caller.
+                        for parsed in parser.finish() {
+                            yield qwen_engine_event(parsed);
+                        }
                         yield event;
                         return;
                     }
@@ -619,6 +663,215 @@ mod tests {
     }
 
     #[test]
+    fn a_think_open_tag_split_from_its_close_matches_the_one_shot_parse() {
+        let text = "<think>\nhello</think>\n\nanswer";
+        let want = parse_completion(text, true);
+        assert_eq!(want.reasoning, "hello");
+        assert_eq!(want.content, "answer");
+        for (left, right) in [
+            ("<think>\nhello", "</think>\n\nanswer"),
+            ("<thi", "nk>\nhello</think>\n\nanswer"),
+        ] {
+            let mut parser = QwenStreamParser::new(true);
+            let mut events = parser.feed(left);
+            events.extend(parser.feed(right));
+            events.extend(parser.finish());
+            let mut got = ParsedQwenCompletion {
+                reasoning: String::new(),
+                content: String::new(),
+                tool_calls: Vec::new(),
+            };
+            for event in events {
+                match event {
+                    QwenEvent::Reasoning(text) => got.reasoning.push_str(&text),
+                    QwenEvent::Content(text) => got.content.push_str(&text),
+                    QwenEvent::ArgumentFragment { .. } => {}
+                }
+            }
+            assert_eq!(
+                got.reasoning, want.reasoning,
+                "feed {left:?} then {right:?} kept the think tag in the reasoning channel"
+            );
+            assert_eq!(got.content, want.content);
+        }
+    }
+
+    #[test]
+    fn a_newline_that_arrives_after_the_think_open_tag_is_not_reasoning() {
+        let text = "<think>\nhello</think>\n\nanswer";
+        let want = parse_completion(text, true);
+        assert_eq!(want.reasoning, "hello");
+        assert_eq!(want.content, "answer");
+
+        let mut parser = QwenStreamParser::new(true);
+        let mut events = parser.feed("<think>");
+        events.extend(parser.feed("\nhello</think>\n\nanswer"));
+        events.extend(parser.finish());
+        let got = parsed_from(events);
+        assert_eq!(
+            got.reasoning, want.reasoning,
+            "the template newline arrived in the chunk after <think>"
+        );
+        assert_eq!(got.content, want.content);
+
+        let mut parser = QwenStreamParser::new(true);
+        let mut events = parser.feed("<think>");
+        events.extend(parser.feed("\nhello"));
+        events.extend(parser.finish());
+        let got = parsed_from(events);
+        assert_eq!(
+            got.reasoning, "hello",
+            "an unclosed think block still drops the template newline from a later chunk"
+        );
+        assert!(got.content.is_empty());
+    }
+
+    #[test]
+    fn a_second_think_tag_stays_in_reasoning_at_every_split() {
+        // The template echo is one `<think>` and one newline. Another `<think>` is the model's
+        // text. It stays when it shares a buffer with `</think>`, and when a split emits it first.
+        for (text, reasoning) in [
+            ("<think><think>\nhello</think>\n\nanswer", "<think>\nhello"),
+            (
+                "<think>\n<think>\nhello</think>\n\nanswer",
+                "<think>\nhello",
+            ),
+            ("hello<think>\nmore</think>\n\nanswer", "hello<think>\nmore"),
+            (
+                "<think>\nsee <think> tag</think>\n\nanswer",
+                "see <think> tag",
+            ),
+        ] {
+            let want = parse_completion(text, true);
+            assert_eq!(want.reasoning, reasoning, "{text}");
+            assert_eq!(want.content, "answer", "{text}");
+            let mut boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+            boundaries.push(text.len());
+            for split in boundaries {
+                let mut parser = QwenStreamParser::new(true);
+                let mut events = parser.feed(&text[..split]);
+                events.extend(parser.feed(&text[split..]));
+                events.extend(parser.finish());
+                let got = parsed_from(events);
+                assert_eq!(
+                    got.reasoning, want.reasoning,
+                    "split at byte {split} of {text}"
+                );
+                assert_eq!(got.content, want.content, "split at byte {split} of {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_engine_error_flushes_a_held_think_prefix() {
+        let engine = QwenResponseEngine::new(Arc::new(HeldThenError {
+            pieces: vec!["<thi".to_owned()],
+        }));
+        let events =
+            futures::executor::block_on(engine.generate(request(true)).collect::<Vec<_>>());
+        let reasoning_at = events
+            .iter()
+            .position(|event| matches!(event, EngineEvent::ReasoningDelta(text) if text == "<thi"));
+        let error_at = events.iter().position(|event| {
+            matches!(
+                event,
+                EngineEvent::Error { code, .. } if code == "engine"
+            )
+        });
+        assert!(
+            reasoning_at.is_some(),
+            "a held prefix of <think> was dropped when the engine errored: {events:?}"
+        );
+        assert!(
+            error_at.is_some(),
+            "the engine error must still be delivered: {events:?}"
+        );
+        assert!(
+            reasoning_at.unwrap() < error_at.unwrap(),
+            "the held prefix must be flushed before the error: {events:?}"
+        );
+
+        let engine = QwenResponseEngine::new(Arc::new(HeldThenError {
+            pieces: vec!["hello</thin".to_owned()],
+        }));
+        let events =
+            futures::executor::block_on(engine.generate(request(true)).collect::<Vec<_>>());
+        let mut reasoning = String::new();
+        let mut saw_error = false;
+        let mut reasoning_before_error = false;
+        for event in &events {
+            match event {
+                EngineEvent::ReasoningDelta(text) => {
+                    if !saw_error {
+                        reasoning_before_error = true;
+                    }
+                    reasoning.push_str(text);
+                }
+                EngineEvent::Error { .. } => saw_error = true,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_error,
+            "the engine error must still be delivered: {events:?}"
+        );
+        assert!(
+            reasoning_before_error,
+            "held reasoning bytes must be flushed before the error: {events:?}"
+        );
+        assert_eq!(
+            reasoning, "hello</thin",
+            "a held suffix of </think> must not be swallowed on error"
+        );
+    }
+
+    /// Emits content pieces and then a terminal engine error. No `Finished` follows.
+    struct HeldThenError {
+        pieces: Vec<String>,
+    }
+
+    impl InferenceEngine for HeldThenError {
+        fn model_id(&self) -> &str {
+            "qwen"
+        }
+
+        fn generate(
+            &self,
+            _request: EngineRequest,
+        ) -> futures::stream::BoxStream<'static, EngineEvent> {
+            let mut events = Vec::new();
+            for piece in &self.pieces {
+                events.push(EngineEvent::ContentDelta(piece.clone()));
+            }
+            events.push(EngineEvent::Error {
+                message: "device fault".to_owned(),
+                code: "engine".to_owned(),
+            });
+            Box::pin(futures::stream::iter(events))
+        }
+
+        fn cluster_stats(&self) -> crate::engine::ClusterStatsSnapshot {
+            crate::engine::ClusterStatsSnapshot::default()
+        }
+    }
+
+    fn parsed_from(events: Vec<QwenEvent>) -> ParsedQwenCompletion {
+        let mut got = ParsedQwenCompletion {
+            reasoning: String::new(),
+            content: String::new(),
+            tool_calls: Vec::new(),
+        };
+        for event in events {
+            match event {
+                QwenEvent::Reasoning(text) => got.reasoning.push_str(&text),
+                QwenEvent::Content(text) => got.content.push_str(&text),
+                QwenEvent::ArgumentFragment { .. } => {}
+            }
+        }
+        got
+    }
+
+    #[test]
     fn every_split_boundary_reassembles_the_same_answer() {
         let text = format!(
             "reasoning first\n</think>\n\nI will check.\n\n{}",
@@ -659,6 +912,80 @@ mod tests {
                 }
             }
             assert_eq!(got, want, "split at byte {split}");
+        }
+    }
+
+    fn streamed(text: &str, thinking: bool, splits: &[usize]) -> ParsedQwenCompletion {
+        let mut parser = QwenStreamParser::new(thinking);
+        let mut events = Vec::new();
+        let mut start = 0usize;
+        for &split in splits {
+            events.extend(parser.feed(&text[start..split]));
+            start = split;
+        }
+        events.extend(parser.feed(&text[start..]));
+        events.extend(parser.finish());
+        let mut got = ParsedQwenCompletion {
+            reasoning: String::new(),
+            content: String::new(),
+            tool_calls: Vec::new(),
+        };
+        for event in events {
+            match event {
+                QwenEvent::Reasoning(text) => got.reasoning.push_str(&text),
+                QwenEvent::Content(text) => got.content.push_str(&text),
+                QwenEvent::ArgumentFragment {
+                    index,
+                    name,
+                    arguments,
+                } => {
+                    assert_eq!(index, got.tool_calls.len());
+                    got.tool_calls.push(ParsedQwenToolCall { name, arguments });
+                }
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn tricky_answers_match_the_one_shot_parse_at_every_split() {
+        let texts = [
+            "<think>\nhello</think>\n\nanswer".to_owned(),
+            format!(
+                "<think>\nreason</think>\n\n{}\n{}",
+                call(
+                    "first",
+                    &parameter("x", "{\"nested\": {\"text\": \"a\\\"b\\\\c\"}}")
+                ),
+                call("second", &parameter("y", "[1, 2.5, true, null]"))
+            ),
+            format!(
+                "pre{}post",
+                call("only", &parameter("v", "value with spaces"))
+            ),
+            "<tool_call>\n<function=broken>\n".to_owned(),
+            "<tool_call>\n<function=a>\n<parameter=x>\nvalue".to_owned(),
+            "<think>\nunclosed".to_owned(),
+            "<think>".to_owned(),
+            "<thi".to_owned(),
+            "hello</think>\n\nplain".to_owned(),
+            "<think></think>".to_owned(),
+        ];
+        for text in &texts {
+            for thinking in [false, true] {
+                let want = parse_completion(text, thinking);
+                let boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+                let mut splits: Vec<Vec<usize>> =
+                    boundaries.iter().map(|&split| vec![split]).collect();
+                splits.push(boundaries.clone());
+                for split_list in splits {
+                    let got = streamed(text, thinking, &split_list);
+                    assert_eq!(
+                        got, want,
+                        "text={text:?} thinking={thinking} splits={split_list:?}"
+                    );
+                }
+            }
         }
     }
 }
